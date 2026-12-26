@@ -72,6 +72,11 @@ export const DEFAULT_CAPABILITIES: GatewayCapabilities = {
   priceVersion: PRICE_VERSION,
 };
 
+export interface StandaloneEnhanceSpec {
+  sourceArtifactId: string;
+  enhanceMode: Exclude<EnhanceMode, "none">;
+}
+
 export interface QuoteLineItem {
   nodeId: string;
   nodeAlias: string;
@@ -83,6 +88,7 @@ export interface QuoteLineItem {
   routeChanged: boolean;
   routeChangeReason?: string;
   inputDigest: string;
+  sourceArtifactId?: string;
   baseWeightedMs: number;
   enhanceWeightedMs: number;
   totalWeightedMs: number;
@@ -121,6 +127,10 @@ export interface QuoteError {
     | "UNVERIFIED_ENHANCE_RATIO"
     | "EMPTY_TIMELINE"
     | "MISSING_SOURCE_CLIP"
+    | "INVALID_TIMELINE_CLIP"
+    | "INVALID_TRANSITION_OVERLAP"
+    | "MISSING_ENHANCED_ARTIFACT"
+    | "MISSING_SOURCE_ARTIFACT"
     | "INVALID_NODE_OP"
     | "EMPTY_BATCH";
   nodeId?: string;
@@ -225,6 +235,41 @@ export function computeNodeInputDigest(graph: CanvasGraph, node: CanvasNode): st
   });
 }
 
+/**
+ * Canonical frozen request digest shared identically by Web Core and SQLite BFF.
+ * Depends strictly on effective node inputs, standalone enhance target artifacts,
+ * and timeline parameters — NEVER on the live price catalog so idempotent lookup
+ * still works cleanly after a priceVersion bump.
+ */
+export function computeBatchRequestDigest(params: {
+  graph: CanvasGraph;
+  nodeIds: string[];
+  enhanceSpecs?: Record<string, StandaloneEnhanceSpec>;
+}): string {
+  const uniqueIds = [...new Set(params.nodeIds)].sort();
+  const nodeMap = new Map(params.graph.nodes.map((n) => [n.id, n]));
+  const items = uniqueIds.map((nodeId) => {
+    const node = nodeMap.get(nodeId);
+    const enhanceSpec = params.enhanceSpecs?.[nodeId] ?? null;
+    if (!node) {
+      return { nodeId, missing: true, enhanceSpec };
+    }
+    return {
+      nodeId,
+      kind: node.kind,
+      inputDigest: computeNodeInputDigest(params.graph, node),
+      enhanceSpec: enhanceSpec
+        ? { sourceArtifactId: enhanceSpec.sourceArtifactId, enhanceMode: enhanceSpec.enhanceMode }
+        : null,
+    };
+  });
+  return stableDigest({
+    projectId: params.graph.projectId,
+    contentRevision: params.graph.contentRevision,
+    items,
+  });
+}
+
 function validateEnhanceRatio(
   mode: EnhanceMode,
   ratio: AspectRatio,
@@ -257,6 +302,7 @@ export function evaluateBatchQuote(params: {
   graph: CanvasGraph;
   nodeIds: string[];
   tenantId: string;
+  enhanceSpecs?: Record<string, StandaloneEnhanceSpec>;
   capabilities?: GatewayCapabilities;
   now?: number;
   ttlMs?: number;
@@ -316,6 +362,58 @@ export function evaluateBatchQuote(params: {
 
     if (node.kind === "video") {
       const cfg = node.config as VideoNodeConfig;
+      const standaloneSpec = params.enhanceSpecs?.[node.id];
+
+      // Standalone enhance-only retry on an existing immutable original artifact (NEVER regenerates base video!)
+      if (standaloneSpec) {
+        if (!standaloneSpec.sourceArtifactId?.trim()) {
+          return {
+            ok: false,
+            error: {
+              code: "MISSING_SOURCE_ARTIFACT",
+              nodeId: node.id,
+              message: `节点「${node.title}」缺少不可变原片产物标识，无法发起单独精修。`,
+            },
+          };
+        }
+        const enhanceErr = validateEnhanceRatio(standaloneSpec.enhanceMode, cfg.ratio, capabilities, node.id);
+        if (enhanceErr) return { ok: false, error: enhanceErr };
+
+        const sec = Math.max(4, Math.min(30, Math.round(cfg.seconds)));
+        const enhWms = sec * (STANDALONE_ENHANCE_MS_PER_SEC[standaloneSpec.enhanceMode] ?? 0);
+        const enhDigest = stableDigest({
+          base: inputDigest,
+          standaloneEnhance: {
+            sourceArtifactId: standaloneSpec.sourceArtifactId,
+            enhanceMode: standaloneSpec.enhanceMode,
+          },
+        });
+        items.push({
+          nodeId: node.id,
+          nodeAlias: node.alias,
+          nodeTitle: node.title,
+          op: "enhance",
+          requestedRoute: "enhance",
+          resolvedRoute: "enhance",
+          resolvedModel: capabilities.enhance.modelName,
+          routeChanged: false,
+          routeChangeReason: `基于现有不可变原片 (${standaloneSpec.sourceArtifactId}) 单独补精修，不重新生成原片`,
+          inputDigest: enhDigest,
+          sourceArtifactId: standaloneSpec.sourceArtifactId,
+          baseWeightedMs: 0,
+          enhanceWeightedMs: enhWms,
+          totalWeightedMs: enhWms,
+          feeBreakdown: [
+            {
+              feeKind: "enhance",
+              label: `独立精修 ${capabilities.enhance.modelName} (${standaloneSpec.enhanceMode} · ${sec}s · 保留原片)`,
+              weightedMs: enhWms,
+            },
+          ],
+        });
+        continue;
+      }
+
       const hasFl2va = inputs.hasFirstFrame || inputs.hasLastFrame;
       const hasMediaControl = hasFl2va || inputs.hasSourceAudio;
 
@@ -416,10 +514,11 @@ export function evaluateBatchQuote(params: {
         };
       }
 
-      // Derive actual source ratios & validate every referenced clip exists
+      // Derive actual source ratios & strictly validate clip source bounds, artifact variant availability, and two-sided xfade headroom
       const derivedRatios = new Set<AspectRatio>();
       let inputTotalSec = 0;
       let overlapTotalSec = 0;
+      const clipDurations: number[] = [];
 
       for (let cIdx = 0; cIdx < clips.length; cIdx++) {
         const clip = clips[cIdx]!;
@@ -434,32 +533,47 @@ export function evaluateBatchQuote(params: {
             },
           };
         }
-        const clipDur = clip.trimEndSec - clip.trimStartSec;
-        if (clipDur <= 0) {
+
+        const sourceMaxSec =
+          srcNode.kind === "video"
+            ? Math.max(4, Math.min(30, Math.round((srcNode.config as VideoNodeConfig).seconds)))
+            : 30;
+        if (
+          !Number.isFinite(clip.trimStartSec) ||
+          !Number.isFinite(clip.trimEndSec) ||
+          clip.trimStartSec < 0 ||
+          clip.trimEndSec <= clip.trimStartSec ||
+          clip.trimEndSec > sourceMaxSec
+        ) {
           return {
             ok: false,
             error: {
-              code: "MISSING_SOURCE_CLIP",
+              code: "INVALID_TIMELINE_CLIP",
               nodeId: node.id,
-              message: `时间线片段「${clip.label}」的有效裁切时长必须大于 0 秒。`,
+              message: `片段「${clip.label}」裁点 [${clip.trimStartSec}s–${clip.trimEndSec}s] 非法或超出片源时长 (${sourceMaxSec}s)，请修正后再询价。`,
             },
           };
         }
-        inputTotalSec += clipDur;
-        if (cIdx < clips.length - 1 && clip.transitionAfter.type === "xfade") {
-          const xfade = Math.max(0, clip.transitionAfter.durationSec);
-          if (xfade > 0 && clipDur <= 2 * xfade) {
+
+        // Verify enhanced variant actually exists before permitting merge/enhance quote
+        if (clip.artifactVariant === "enhanced") {
+          const hasEnhancedAsset =
+            Boolean(srcNode.enhancedPreviewUrl) || Boolean(clip.artifactId?.startsWith("art_enh_"));
+          if (!hasEnhancedAsset) {
             return {
               ok: false,
               error: {
-                code: "MISSING_SOURCE_CLIP",
+                code: "MISSING_ENHANCED_ARTIFACT",
                 nodeId: node.id,
-                message: `片段「${clip.label}」时长 (${clipDur.toFixed(1)}s) 不足以承载 ${xfade}s 叠化转场。`,
+                message: `片段「${clip.label}」指定使用精修版本，但该镜头尚无可用精修产物；请先单独补精修，或明确改选原片版本。`,
               },
             };
           }
-          overlapTotalSec += xfade;
         }
+
+        const clipDur = Number((clip.trimEndSec - clip.trimStartSec).toFixed(3));
+        clipDurations.push(clipDur);
+        inputTotalSec += clipDur;
 
         if (srcNode.kind === "video") {
           derivedRatios.add((srcNode.config as VideoNodeConfig).ratio);
@@ -467,6 +581,45 @@ export function evaluateBatchQuote(params: {
           derivedRatios.add((srcNode.config as ImageNodeConfig).ratio);
         } else {
           derivedRatios.add("16:9");
+        }
+      }
+
+      // Two-sided crossfade headroom validation across adjacent clips (both outgoing AND incoming clips must have room!)
+      for (let cIdx = 0; cIdx < clips.length; cIdx++) {
+        const clip = clips[cIdx]!;
+        const durA = clipDurations[cIdx]!;
+        const prevXfade =
+          cIdx > 0 && clips[cIdx - 1]!.transitionAfter.type === "xfade"
+            ? Math.max(0, clips[cIdx - 1]!.transitionAfter.durationSec)
+            : 0;
+        const nextXfade =
+          cIdx < clips.length - 1 && clip.transitionAfter.type === "xfade"
+            ? Math.max(0, clip.transitionAfter.durationSec)
+            : 0;
+
+        if (cIdx < clips.length - 1 && clip.transitionAfter.type === "xfade") {
+          const durB = clipDurations[cIdx + 1]!;
+          if (nextXfade <= 0 || nextXfade >= durA || nextXfade >= durB) {
+            return {
+              ok: false,
+              error: {
+                code: "INVALID_TRANSITION_OVERLAP",
+                nodeId: node.id,
+                message: `片段「${clip.label}」(${durA.toFixed(1)}s) 与下一段「${clips[cIdx + 1]!.label}」(${durB.toFixed(1)}s) 的 ${nextXfade}s 叠化超出相邻片段可用时长，请缩短叠化或改用硬切。`,
+              },
+            };
+          }
+          overlapTotalSec += nextXfade;
+        }
+        if (prevXfade + nextXfade >= durA) {
+          return {
+            ok: false,
+            error: {
+              code: "INVALID_TRANSITION_OVERLAP",
+              nodeId: node.id,
+              message: `片段「${clip.label}」(${durA.toFixed(1)}s) 前后叠化总时长 (${(prevXfade + nextXfade).toFixed(1)}s) 已耗尽有效画面，请调短叠化时长。`,
+            },
+          };
         }
       }
 

@@ -2,6 +2,7 @@ import { Database } from "bun:sqlite";
 import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import {
+  computeBatchRequestDigest,
   DEFAULT_CAPABILITIES,
   UNIT_WEIGHTED_MS,
   evaluateBatchQuote,
@@ -16,6 +17,7 @@ import {
   type LedgerEntry,
   type QuoteError,
   type ServerQuote,
+  type StandaloneEnhanceSpec,
   type SubmitBatchError,
 } from "@deer-studio/core";
 
@@ -31,44 +33,83 @@ export interface BffTenantUsage {
   settledUnitsDisplay: string;
 }
 
+export interface MergeClipInput {
+  clipId: string;
+  artifactId: string;
+  artifactVariant: "orig" | "enhanced";
+  trimStartSec: number;
+  trimEndSec: number;
+  transitionType?: "cut" | "xfade";
+  transitionDurationSec?: number;
+}
+
+export interface MergeAudioTrackInput {
+  artifactId: string;
+  label?: string;
+  startSec: number;
+  endSec?: number;
+  volume: number;
+}
+
 export interface MergeJobInput {
   projectId: string;
-  clips: Array<{
-    artifactId: string;
-    trimStartSec: number;
-    trimEndSec: number;
-    transition?: "cut" | "xfade";
-  }>;
-  audioArtifactId?: string | null;
+  idempotencyKey: string;
+  executionIntentId: string;
+  targetFps?: 24 | 25;
+  clips: MergeClipInput[];
+  audioTrack?: MergeAudioTrackInput | null;
 }
 
 export interface MergeJobRecord {
   mergeJobId: string;
   tenantId: string;
   projectId: string;
+  idempotencyKey: string;
+  executionIntentId: string;
+  requestDigest: string;
+  targetFps: 24 | 25;
   status: "queued" | "succeeded";
-  clipArtifactIds: string[];
-  audioArtifactId: string | null;
+  clips: MergeClipInput[];
+  audioTrack: MergeAudioTrackInput | null;
   outputArtifactId: string;
+  outputPreviewUrl: string;
   createdAt: number;
 }
+
+export interface SqliteBffOptions {
+  /**
+   * When > 0 (e.g., 850ms for live local Web<->BFF preview), offline-mock batches automatically
+   * advance once `complete_at` passes (surviving process restarts via SQLite persistence).
+   * When 0 (default for deterministic unit tests), batches stay `running` until `advanceBatch()` is called.
+   */
+  autoCompleteMs?: number;
+}
+
+const REAL_IMAGE_SAMPLES = [
+  "/samples/shot_01_cottage.jpg",
+  "/samples/shot_02_duo_closeup.jpg",
+  "/samples/shot_03_night_star.jpg",
+  "/samples/shot_04_candle_finale.jpg",
+] as const;
 
 function nextUid(prefix: string): string {
   return `${prefix}_${crypto.randomUUID().replace(/-/g, "").slice(0, 14)}`;
 }
 
 /**
- * Production-grade M1b SQLite WAL transactional ledger & idempotent batch engine.
+ * Production-grade M1b SQLite WAL transactional ledger & idempotent batch/merge engine.
  * Runs 100% offline in M1b-offline mode (never calls production clusters or charges real quotas).
  */
 export class SqliteBffStore {
   public readonly db: Database;
   private capabilities: GatewayCapabilities = structuredClone(DEFAULT_CAPABILITIES);
+  private readonly autoCompleteMs: number;
 
-  constructor(dbPath: string = ":memory:") {
+  constructor(dbPath: string = ":memory:", options: SqliteBffOptions = {}) {
     if (dbPath !== ":memory:") {
       mkdirSync(dirname(dbPath), { recursive: true });
     }
+    this.autoCompleteMs = Math.max(0, options.autoCompleteMs ?? 0);
     this.db = new Database(dbPath, { create: true });
     this.initSchema();
     this.seedDefaultTenants();
@@ -129,6 +170,7 @@ export class SqliteBffStore {
         request_digest TEXT NOT NULL,
         price_version TEXT NOT NULL,
         chaos_mode TEXT NOT NULL DEFAULT 'normal',
+        complete_at INTEGER,
         created_at INTEGER NOT NULL
       );
 
@@ -141,6 +183,7 @@ export class SqliteBffStore {
         op TEXT NOT NULL,
         resolved_route TEXT NOT NULL,
         resolved_model TEXT NOT NULL,
+        source_artifact_id TEXT,
         upstream_id TEXT NOT NULL,
         status TEXT NOT NULL CHECK (status IN ('queued', 'running', 'succeeded', 'failed')),
         reservations_json TEXT NOT NULL,
@@ -156,18 +199,19 @@ export class SqliteBffStore {
         op TEXT NOT NULL,
         idempotency_key TEXT NOT NULL,
         request_digest TEXT NOT NULL,
-        batch_id TEXT NOT NULL REFERENCES batches(batch_id),
+        target_id TEXT NOT NULL,
         created_at INTEGER NOT NULL,
         PRIMARY KEY (tenant_id, op, idempotency_key)
       );
 
       CREATE TABLE IF NOT EXISTS execution_intent_records (
         tenant_id TEXT NOT NULL REFERENCES tenants(tenant_id),
+        op TEXT NOT NULL,
         execution_intent_id TEXT NOT NULL,
         request_digest TEXT NOT NULL,
-        batch_id TEXT NOT NULL REFERENCES batches(batch_id),
+        target_id TEXT NOT NULL,
         created_at INTEGER NOT NULL,
-        PRIMARY KEY (tenant_id, execution_intent_id)
+        PRIMARY KEY (tenant_id, op, execution_intent_id)
       );
 
       CREATE TABLE IF NOT EXISTS quota_ledger (
@@ -207,13 +251,29 @@ export class SqliteBffStore {
         merge_job_id TEXT PRIMARY KEY,
         tenant_id TEXT NOT NULL REFERENCES tenants(tenant_id),
         project_id TEXT NOT NULL,
+        idempotency_key TEXT NOT NULL,
+        execution_intent_id TEXT NOT NULL,
+        request_digest TEXT NOT NULL,
+        target_fps INTEGER NOT NULL DEFAULT 24,
         status TEXT NOT NULL,
-        clip_artifact_ids_json TEXT NOT NULL,
-        audio_artifact_id TEXT,
+        clips_json TEXT NOT NULL,
+        audio_track_json TEXT,
         output_artifact_id TEXT NOT NULL,
+        output_preview_url TEXT NOT NULL,
         created_at INTEGER NOT NULL
       );
     `);
+
+    // Lightweight additive migrations if opening an older M1b SQLite file
+    this.ensureColumn("batches", "complete_at", "INTEGER");
+    this.ensureColumn("jobs", "source_artifact_id", "TEXT");
+  }
+
+  private ensureColumn(table: string, column: string, colDef: string): void {
+    const cols = this.db.query<{ name: string }, []>(`PRAGMA table_info(${table})`).all();
+    if (!cols.some((c) => c.name === column)) {
+      this.db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${colDef}`);
+    }
   }
 
   private seedDefaultTenants(): void {
@@ -237,7 +297,29 @@ export class SqliteBffStore {
     this.capabilities = structuredClone(next);
   }
 
+  /**
+   * Advances any offline-mock batches whose persisted `complete_at` deadline has elapsed.
+   * Ensures live Web<->BFF completions work deterministically and survive BFF restarts!
+   */
+  advanceDueOfflineBatches(now = Date.now()): void {
+    if (this.autoCompleteMs <= 0) return;
+    const due = this.db
+      .query<{ batch_id: string; tenant_id: string }, [number]>(
+        `SELECT DISTINCT b.batch_id, b.tenant_id
+         FROM batches b
+         JOIN jobs j ON j.batch_id = b.batch_id
+         WHERE b.complete_at IS NOT NULL
+           AND b.complete_at <= ?
+           AND j.status IN ('queued', 'running')`,
+      )
+      .all(now);
+    for (const row of due) {
+      this.advanceBatch({ tenantId: row.tenant_id, batchId: row.batch_id, now });
+    }
+  }
+
   getTenantUsage(tenantId: string): BffTenantUsage | null {
+    this.advanceDueOfflineBatches();
     const row = this.db
       .query<
         {
@@ -269,6 +351,7 @@ export class SqliteBffStore {
   }
 
   getLedger(tenantId: string): LedgerEntry[] {
+    this.advanceDueOfflineBatches();
     const rows = this.db
       .query<
         {
@@ -305,9 +388,11 @@ export class SqliteBffStore {
     graph: CanvasGraph;
     nodeIds: string[];
     tenantId: string;
+    enhanceSpecs?: Record<string, StandaloneEnhanceSpec>;
     now?: number;
     ttlMs?: number;
   }): { ok: true; quote: ServerQuote } | { ok: false; error: QuoteError } {
+    this.advanceDueOfflineBatches();
     const now = params.now ?? Date.now();
     const res = evaluateBatchQuote({
       ...params,
@@ -315,6 +400,27 @@ export class SqliteBffStore {
       capabilities: this.capabilities,
     });
     if (!res.ok) return res;
+
+    // For standalone enhance quotes, validate source artifact ownership early
+    for (const item of res.quote.items) {
+      if (item.sourceArtifactId) {
+        const owner = this.db
+          .query<{ tenant_id: string }, [string]>(
+            `SELECT tenant_id FROM artifact_owners WHERE artifact_id = ?`,
+          )
+          .get(item.sourceArtifactId);
+        if (!owner || owner.tenant_id !== params.tenantId) {
+          return {
+            ok: false,
+            error: {
+              code: "MISSING_SOURCE_ARTIFACT",
+              nodeId: item.nodeId,
+              message: `节点「${item.nodeTitle}」引用的原片产物 (${item.sourceArtifactId}) 不存在或无权访问。`,
+            },
+          };
+        }
+      }
+    }
 
     const q = res.quote;
     this.db
@@ -463,6 +569,7 @@ export class SqliteBffStore {
           op: AcceptedBatch["jobs"][number]["op"];
           resolved_route: string;
           resolved_model: string;
+          source_artifact_id: string | null;
           upstream_id: string;
           status: AcceptedBatch["jobs"][number]["status"];
           reservations_json: string;
@@ -472,8 +579,8 @@ export class SqliteBffStore {
         },
         [string]
       >(
-        `SELECT job_id, node_id, node_alias, op, resolved_route, resolved_model, upstream_id,
-                status, reservations_json, artifact_ids_json, preview_urls_json, error_text
+        `SELECT job_id, node_id, node_alias, op, resolved_route, resolved_model, source_artifact_id,
+                upstream_id, status, reservations_json, artifact_ids_json, preview_urls_json, error_text
          FROM jobs WHERE batch_id = ? ORDER BY rowid ASC`,
       )
       .all(batchId);
@@ -497,6 +604,7 @@ export class SqliteBffStore {
         status: j.status,
         resolvedRoute: j.resolved_route,
         resolvedModel: j.resolved_model,
+        sourceArtifactId: j.source_artifact_id ?? undefined,
         reservations: JSON.parse(j.reservations_json) as FeeReservation[],
         artifactIds: JSON.parse(j.artifact_ids_json),
         previewUrls: j.preview_urls_json ? JSON.parse(j.preview_urls_json) : undefined,
@@ -505,29 +613,86 @@ export class SqliteBffStore {
     };
   }
 
+  private hydrateMergeJob(tenantId: string, mergeJobId: string): MergeJobRecord | null {
+    const row = this.db
+      .query<
+        {
+          merge_job_id: string;
+          tenant_id: string;
+          project_id: string;
+          idempotency_key: string;
+          execution_intent_id: string;
+          request_digest: string;
+          target_fps: 24 | 25;
+          status: "queued" | "succeeded";
+          clips_json: string;
+          audio_track_json: string | null;
+          output_artifact_id: string;
+          output_preview_url: string;
+          created_at: number;
+        },
+        [string, string]
+      >(
+        `SELECT merge_job_id, tenant_id, project_id, idempotency_key, execution_intent_id,
+                request_digest, target_fps, status, clips_json, audio_track_json,
+                output_artifact_id, output_preview_url, created_at
+         FROM merge_jobs WHERE merge_job_id = ? AND tenant_id = ?`,
+      )
+      .get(mergeJobId, tenantId);
+    if (!row) return null;
+    return {
+      mergeJobId: row.merge_job_id,
+      tenantId: row.tenant_id,
+      projectId: row.project_id,
+      idempotencyKey: row.idempotency_key,
+      executionIntentId: row.execution_intent_id,
+      requestDigest: row.request_digest,
+      targetFps: row.target_fps,
+      status: row.status,
+      clips: JSON.parse(row.clips_json) as MergeClipInput[],
+      audioTrack: row.audio_track_json ? (JSON.parse(row.audio_track_json) as MergeAudioTrackInput) : null,
+      outputArtifactId: row.output_artifact_id,
+      outputPreviewUrl: row.output_preview_url,
+      createdAt: row.created_at,
+    };
+  }
+
   getBatch(tenantId: string, batchId: string): AcceptedBatch | null {
+    this.advanceDueOfflineBatches();
     return this.hydrateBatch(tenantId, batchId);
+  }
+
+  getMergeJob(tenantId: string, mergeJobId: string): MergeJobRecord | null {
+    return this.hydrateMergeJob(tenantId, mergeJobId);
   }
 
   resolveByIdempotency(params: {
     tenantId: string;
-    op: "batch";
+    op: "batch" | "merge";
     idempotencyKey: string;
-  }): { found: true; batch: AcceptedBatch } | { found: false } {
+  }):
+    | { found: true; op: "batch"; batch: AcceptedBatch }
+    | { found: true; op: "merge"; mergeJob: MergeJobRecord }
+    | { found: false } {
+    this.advanceDueOfflineBatches();
     const rec = this.db
-      .query<{ batch_id: string }, [string, string, string]>(
-        `SELECT batch_id FROM idempotency_records WHERE tenant_id = ? AND op = ? AND idempotency_key = ?`,
+      .query<{ target_id: string }, [string, string, string]>(
+        `SELECT target_id FROM idempotency_records WHERE tenant_id = ? AND op = ? AND idempotency_key = ?`,
       )
       .get(params.tenantId, params.op, params.idempotencyKey);
     if (!rec) return { found: false };
-    const batch = this.hydrateBatch(params.tenantId, rec.batch_id);
-    return batch ? { found: true, batch } : { found: false };
+    if (params.op === "merge") {
+      const mergeJob = this.hydrateMergeJob(params.tenantId, rec.target_id);
+      return mergeJob ? { found: true, op: "merge", mergeJob } : { found: false };
+    }
+    const batch = this.hydrateBatch(params.tenantId, rec.target_id);
+    return batch ? { found: true, op: "batch", batch } : { found: false };
   }
 
   /**
-   * Executes idempotency/intent deduplication, approval validation, server re-quote,
-   * approval consumption, quota reservation, batch/job/upstream persistence, and ledger insert
-   * inside ONE atomic SQLite `BEGIN IMMEDIATE` transaction.
+   * Executes canonical frozen-input idempotency/intent deduplication, strict approval/intent match,
+   * server re-quote, approval consumption, quota reservation, batch/job/upstream persistence, and
+   * ledger insert inside ONE atomic SQLite `BEGIN IMMEDIATE` transaction.
    */
   submitBatch(params: {
     graph: CanvasGraph;
@@ -537,15 +702,18 @@ export class SqliteBffStore {
     idempotencyKey: string;
     executionIntentId?: string;
     nodeIds: string[];
+    enhanceSpecs?: Record<string, StandaloneEnhanceSpec>;
     chaosMode?: ChaosMode;
     now?: number;
   }): { ok: true; batch: AcceptedBatch } | { ok: false; error: SubmitBatchError } {
+    this.advanceDueOfflineBatches();
     const now = params.now ?? Date.now();
     const sortedNodeIds = [...new Set(params.nodeIds)].sort();
-    const requestDigest = stableDigest({
-      projectId: params.graph.projectId,
-      contentRevision: params.graph.contentRevision,
+    // Shared canonical frozen-input digest (identical to Web Core; independent of price table!)
+    const requestDigest = computeBatchRequestDigest({
+      graph: params.graph,
       nodeIds: sortedNodeIds,
+      enhanceSpecs: params.enhanceSpecs,
     });
 
     type TxOutcome =
@@ -553,10 +721,10 @@ export class SqliteBffStore {
       | { ok: false; error: SubmitBatchError };
 
     const runTx = this.db.transaction((): TxOutcome => {
-      // 1. Idempotency check (runs BEFORE expiry/approval checks so dropped receipts ALWAYS recover!)
+      // 1. Idempotency check FIRST (runs BEFORE expiry/priceVersion checks so dropped receipts ALWAYS recover!)
       const existingIdem = this.db
-        .query<{ request_digest: string; batch_id: string }, [string, string]>(
-          `SELECT request_digest, batch_id FROM idempotency_records
+        .query<{ request_digest: string; target_id: string }, [string, string]>(
+          `SELECT request_digest, target_id FROM idempotency_records
            WHERE tenant_id = ? AND op = 'batch' AND idempotency_key = ?`,
         )
         .get(params.tenantId, params.idempotencyKey);
@@ -568,11 +736,11 @@ export class SqliteBffStore {
             error: {
               status: 409,
               code: "IDEMPOTENCY_CONFLICT",
-              message: "同一 Idempotency-Key 被用于不同请求内容，已拒绝。",
+              message: "同一 Idempotency-Key 被用于不同有效输入参数，已拒绝执行以防错扣。",
             },
           };
         }
-        const batch = this.hydrateBatch(params.tenantId, existingIdem.batch_id)!;
+        const batch = this.hydrateBatch(params.tenantId, existingIdem.target_id)!;
         return { ok: true, batch, dropReceiptAfterCommit: false };
       }
 
@@ -626,12 +794,27 @@ export class SqliteBffStore {
         };
       }
 
-      // 3. Cross-tab executionIntentId deduplication (runs BEFORE approval consumption!)
-      const effectiveIntentId = params.executionIntentId?.trim() || aprRow.execution_intent_id;
+      // 3. Codex invariant: approval executionIntentId MUST NOT be silently overridden by submit payload!
+      if (
+        params.executionIntentId?.trim() &&
+        params.executionIntentId.trim() !== aprRow.execution_intent_id
+      ) {
+        return {
+          ok: false,
+          error: {
+            status: 409,
+            code: "EXECUTION_INTENT_MISMATCH",
+            message: "提交参数中的执行意图与审批记录绑定的执行意图不一致，已拦截。",
+          },
+        };
+      }
+
+      // Always bind canonical intent from the approval record
+      const effectiveIntentId = aprRow.execution_intent_id;
       const existingIntent = this.db
-        .query<{ request_digest: string; batch_id: string }, [string, string]>(
-          `SELECT request_digest, batch_id FROM execution_intent_records
-           WHERE tenant_id = ? AND execution_intent_id = ?`,
+        .query<{ request_digest: string; target_id: string }, [string, string]>(
+          `SELECT request_digest, target_id FROM execution_intent_records
+           WHERE tenant_id = ? AND op = 'batch' AND execution_intent_id = ?`,
         )
         .get(params.tenantId, effectiveIntentId);
 
@@ -641,18 +824,21 @@ export class SqliteBffStore {
             ok: false,
             error: {
               status: 409,
-              code: "IDEMPOTENCY_CONFLICT",
-              message: "同一执行意图被用于不同任务范围，请重新询价确认。",
+              code: aprRow.consumed === 1 ? "APPROVAL_ALREADY_CONSUMED" : "IDEMPOTENCY_CONFLICT",
+              message:
+                aprRow.consumed === 1
+                  ? "该确认单已消费且提交内容不一致，禁止复用。"
+                  : "同一执行意图被用于不同任务参数，请重新询价确认。",
             },
           };
         }
         this.db
           .prepare(
-            `INSERT OR IGNORE INTO idempotency_records (tenant_id, op, idempotency_key, request_digest, batch_id, created_at)
+            `INSERT OR IGNORE INTO idempotency_records (tenant_id, op, idempotency_key, request_digest, target_id, created_at)
              VALUES (?, 'batch', ?, ?, ?, ?)`,
           )
-          .run(params.tenantId, params.idempotencyKey, requestDigest, existingIntent.batch_id, now);
-        const batch = this.hydrateBatch(params.tenantId, existingIntent.batch_id)!;
+          .run(params.tenantId, params.idempotencyKey, requestDigest, existingIntent.target_id, now);
+        const batch = this.hydrateBatch(params.tenantId, existingIntent.target_id)!;
         return { ok: true, batch, dropReceiptAfterCommit: false };
       }
 
@@ -696,6 +882,7 @@ export class SqliteBffStore {
         graph: params.graph,
         nodeIds: sortedNodeIds,
         tenantId: params.tenantId,
+        enhanceSpecs: params.enhanceSpecs,
         capabilities: this.capabilities,
         now,
       });
@@ -741,6 +928,23 @@ export class SqliteBffStore {
             },
           };
         }
+        if (item.sourceArtifactId) {
+          const owner = this.db
+            .query<{ tenant_id: string }, [string]>(
+              `SELECT tenant_id FROM artifact_owners WHERE artifact_id = ?`,
+            )
+            .get(item.sourceArtifactId);
+          if (!owner || owner.tenant_id !== params.tenantId) {
+            return {
+              ok: false,
+              error: {
+                status: 403,
+                code: "SOURCE_ARTIFACT_UNAVAILABLE",
+                message: `节点「${item.nodeTitle}」引用的原片产物 (${item.sourceArtifactId}) 不可用或无权访问。`,
+              },
+            };
+          }
+        }
       }
 
       // 5. Atomic tenant balance check & reservation
@@ -785,12 +989,14 @@ export class SqliteBffStore {
 
       const batchId = nextUid("batch");
       const effectiveChaos: ChaosMode = params.chaosMode ?? "normal";
+      const completeAt = this.autoCompleteMs > 0 ? now + this.autoCompleteMs : null;
+
       this.db
         .prepare(
           `INSERT INTO batches (
             batch_id, approval_id, execution_intent_id, tenant_id, project_id,
-            idempotency_key, request_digest, price_version, chaos_mode, created_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+            idempotency_key, request_digest, price_version, chaos_mode, complete_at, created_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         )
         .run(
           batchId,
@@ -802,15 +1008,16 @@ export class SqliteBffStore {
           requestDigest,
           reQuote.quote.priceVersion,
           effectiveChaos,
+          completeAt,
           now,
         );
 
       const insertJob = this.db.prepare(
         `INSERT INTO jobs (
           job_id, batch_id, tenant_id, node_id, node_alias, op, resolved_route, resolved_model,
-          upstream_id, status, reservations_json, artifact_ids_json, preview_urls_json, error_text,
-          created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'running', ?, '{}', NULL, NULL, ?, ?)`,
+          source_artifact_id, upstream_id, status, reservations_json, artifact_ids_json,
+          preview_urls_json, error_text, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'running', ?, ?, NULL, NULL, ?, ?)`,
       );
       const insertLedger = this.db.prepare(
         `INSERT INTO quota_ledger (
@@ -854,8 +1061,10 @@ export class SqliteBffStore {
           item.op,
           item.resolvedRoute,
           item.resolvedModel,
+          item.sourceArtifactId ?? null,
           upstreamId,
           JSON.stringify(reservations),
+          JSON.stringify(item.sourceArtifactId ? { orig: item.sourceArtifactId } : {}),
           now,
           now,
         );
@@ -863,15 +1072,15 @@ export class SqliteBffStore {
 
       this.db
         .prepare(
-          `INSERT INTO idempotency_records (tenant_id, op, idempotency_key, request_digest, batch_id, created_at)
+          `INSERT INTO idempotency_records (tenant_id, op, idempotency_key, request_digest, target_id, created_at)
            VALUES (?, 'batch', ?, ?, ?, ?)`,
         )
         .run(params.tenantId, params.idempotencyKey, requestDigest, batchId, now);
 
       this.db
         .prepare(
-          `INSERT INTO execution_intent_records (tenant_id, execution_intent_id, request_digest, batch_id, created_at)
-           VALUES (?, ?, ?, ?, ?)`,
+          `INSERT INTO execution_intent_records (tenant_id, op, execution_intent_id, request_digest, target_id, created_at)
+           VALUES (?, 'batch', ?, ?, ?, ?)`,
         )
         .run(params.tenantId, effectiveIntentId, requestDigest, batchId, now);
 
@@ -901,8 +1110,11 @@ export class SqliteBffStore {
   }
 
   /**
-   * Atomically settles or releases a single reservation inside SQLite, backed by
-   * the partial unique index `one_outcome_per_reservation` so dual settle+release is impossible.
+   * Atomically settles or releases a single reservation inside SQLite.
+   * Enforces BOTH:
+   * 1. Exclusive terminal outcome via `one_outcome_per_reservation` partial unique index.
+   * 2. Strict Ledger Amount Conservation: amount, tenant, batch, job, and feeKind MUST match the
+   *    original `reserved` row identically — any mismatch throws & rolls back with ZERO dangling residue!
    */
   finalizeReservation(params: {
     tenantId: string;
@@ -910,7 +1122,7 @@ export class SqliteBffStore {
     jobId: string;
     reservationId: string;
     feeKind: FeeReservation["feeKind"];
-    weightedMs: number;
+    weightedMs?: number;
     phase: "settled" | "released";
     reason: string;
     now?: number;
@@ -918,13 +1130,40 @@ export class SqliteBffStore {
     const now = params.now ?? Date.now();
     const tx = this.db.transaction(() => {
       const reservedRow = this.db
-        .query<{ weighted_ms: number; tenant_id: string }, [string]>(
-          `SELECT weighted_ms, tenant_id FROM quota_ledger WHERE reservation_id = ? AND phase = 'reserved'`,
+        .query<
+          {
+            tenant_id: string;
+            batch_id: string;
+            job_id: string;
+            fee_kind: FeeReservation["feeKind"];
+            weighted_ms: number;
+          },
+          [string]
+        >(
+          `SELECT tenant_id, batch_id, job_id, fee_kind, weighted_ms
+           FROM quota_ledger WHERE reservation_id = ? AND phase = 'reserved'`,
         )
         .get(params.reservationId);
-      if (!reservedRow || reservedRow.tenant_id !== params.tenantId) {
-        throw new Error(`Reservation not found or tenant mismatch: ${params.reservationId}`);
+
+      if (!reservedRow) {
+        throw new Error(`LEDGER_RESERVATION_NOT_FOUND: ${params.reservationId}`);
       }
+      if (
+        reservedRow.tenant_id !== params.tenantId ||
+        reservedRow.batch_id !== params.batchId ||
+        reservedRow.job_id !== params.jobId ||
+        reservedRow.fee_kind !== params.feeKind
+      ) {
+        throw new Error(`LEDGER_CONSERVATION_IDENTITY_MISMATCH: ${params.reservationId}`);
+      }
+      if (params.weightedMs !== undefined && params.weightedMs !== reservedRow.weighted_ms) {
+        throw new Error(
+          `LEDGER_CONSERVATION_AMOUNT_MISMATCH: reserved=${reservedRow.weighted_ms}, requested=${params.weightedMs}`,
+        );
+      }
+
+      // Authoritative amount ALWAYS comes from the original reserved row!
+      const exactAmount = reservedRow.weighted_ms;
 
       // Database-enforced exclusive terminal insert (throws SQLITE_CONSTRAINT_UNIQUE on duplicate settle/release!)
       this.db
@@ -935,41 +1174,47 @@ export class SqliteBffStore {
         )
         .run(
           nextUid("led"),
-          params.tenantId,
-          params.batchId,
-          params.jobId,
+          reservedRow.tenant_id,
+          reservedRow.batch_id,
+          reservedRow.job_id,
           params.reservationId,
-          params.feeKind,
+          reservedRow.fee_kind,
           params.phase,
-          params.weightedMs,
+          exactAmount,
           params.reason,
           now,
         );
 
       if (params.phase === "settled") {
-        this.db
+        const res = this.db
           .prepare(
             `UPDATE tenants
              SET reserved_weighted_ms = reserved_weighted_ms - ?,
                  settled_weighted_ms = settled_weighted_ms + ?
-             WHERE tenant_id = ?`,
+             WHERE tenant_id = ? AND reserved_weighted_ms >= ?`,
           )
-          .run(params.weightedMs, params.weightedMs, params.tenantId);
+          .run(exactAmount, exactAmount, reservedRow.tenant_id, exactAmount);
+        if (res.changes !== 1) {
+          throw new Error(`LEDGER_RESERVED_UNDERFLOW: ${params.reservationId}`);
+        }
       } else {
-        this.db
+        const res = this.db
           .prepare(
             `UPDATE tenants
              SET reserved_weighted_ms = reserved_weighted_ms - ?
-             WHERE tenant_id = ?`,
+             WHERE tenant_id = ? AND reserved_weighted_ms >= ?`,
           )
-          .run(params.weightedMs, params.tenantId);
+          .run(exactAmount, reservedRow.tenant_id, exactAmount);
+        if (res.changes !== 1) {
+          throw new Error(`LEDGER_RESERVED_UNDERFLOW: ${params.reservationId}`);
+        }
       }
     });
     tx.immediate();
   }
 
   /**
-   * Offline deterministic batch completion helper (for M1b offline integration testing).
+   * Offline deterministic batch completion helper (also called by `advanceDueOfflineBatches`).
    */
   advanceBatch(params: {
     tenantId: string;
@@ -1004,7 +1249,66 @@ export class SqliteBffStore {
       batch.jobs.forEach((job, idx) => {
         if (job.status === "succeeded" || job.status === "failed") return;
 
-        const failWholeJob = mode === "partial_batch_fail" && idx === batch.jobs.length - 1;
+        // Standalone enhance-only retry: NEVER regenerate original artifact!
+        if (job.op === "enhance" && job.sourceArtifactId) {
+          const origRow = this.db
+            .query<{ url: string }, [string, string]>(
+              `SELECT url FROM artifact_owners WHERE artifact_id = ? AND tenant_id = ?`,
+            )
+            .get(job.sourceArtifactId, params.tenantId);
+          const origUrl = origRow?.url ?? "/samples/ab_orig_draft.jpg";
+          const artifactIds: { orig?: string; enhanced?: string } = { orig: job.sourceArtifactId };
+          const previewUrls: { orig?: string; enhanced?: string } = { orig: origUrl };
+          let errorText: string | null = null;
+
+          const updatedRsvs: FeeReservation[] = job.reservations.map((r) => {
+            if (mode === "enhance_fail_keep_orig") {
+              this.finalizeReservation({
+                tenantId: params.tenantId,
+                batchId: batch.batchId,
+                jobId: job.jobId,
+                reservationId: r.reservationId,
+                feeKind: r.feeKind,
+                weightedMs: r.weightedMs,
+                phase: "released",
+                reason: `释放 · ${job.nodeAlias} 单独精修再次失败（原片未变动）`,
+                now,
+              });
+              errorText = "原片保持不变；本次单独精修失败，精修费用已全额释放退回。";
+              return { ...r, phase: "released", releasedAt: now };
+            }
+            const enhId = nextUid("art_enh");
+            const enhUrl = "/samples/ab_enhanced_7b.jpg";
+            insertArtifact.run(enhId, params.tenantId, "video", `${job.nodeAlias} 独立精修`, enhUrl, now);
+            artifactIds.enhanced = enhId;
+            previewUrls.enhanced = enhUrl;
+            this.finalizeReservation({
+              tenantId: params.tenantId,
+              batchId: batch.batchId,
+              jobId: job.jobId,
+              reservationId: r.reservationId,
+              feeKind: r.feeKind,
+              weightedMs: r.weightedMs,
+              phase: "settled",
+              reason: `结算 · ${job.nodeAlias} 单独精修完成（保留原片）`,
+              now,
+            });
+            return { ...r, phase: "settled", settledAt: now };
+          });
+
+          updateJob.run(
+            "succeeded",
+            JSON.stringify(updatedRsvs),
+            JSON.stringify(artifactIds),
+            JSON.stringify(previewUrls),
+            errorText,
+            now,
+            job.jobId,
+          );
+          return;
+        }
+
+        const failWholeJob = mode === "partial_batch_fail" && batch.jobs.length > 1 && idx === batch.jobs.length - 1;
         const failEnhanceOnly =
           mode === "enhance_fail_keep_orig" && job.reservations.some((r) => r.feeKind === "enhance");
 
@@ -1037,7 +1341,10 @@ export class SqliteBffStore {
 
         const mediaKind: "image" | "video" = job.op === "image" ? "image" : "video";
         const origId = nextUid("art_orig");
-        const origUrl = `/samples/christmas_kf${(idx % 4) + 1}.jpg`;
+        const origUrl =
+          job.op === "image"
+            ? REAL_IMAGE_SAMPLES[idx % REAL_IMAGE_SAMPLES.length]!
+            : "/samples/ab_orig_draft.jpg";
         insertArtifact.run(origId, params.tenantId, mediaKind, `${job.nodeAlias} 原片`, origUrl, now);
 
         const artifactIds: { orig?: string; enhanced?: string } = { orig: origId };
@@ -1062,7 +1369,7 @@ export class SqliteBffStore {
               return { ...r, phase: "released", releasedAt: now };
             }
             const enhId = nextUid("art_enh");
-            const enhUrl = `/samples/christmas_kf${(idx % 4) + 1}_enhanced.jpg`;
+            const enhUrl = "/samples/ab_enhanced_7b.jpg";
             insertArtifact.run(enhId, params.tenantId, mediaKind, `${job.nodeAlias} 精修`, enhUrl, now);
             artifactIds.enhanced = enhId;
             previewUrls.enhanced = enhUrl;
@@ -1105,6 +1412,7 @@ export class SqliteBffStore {
         );
       });
 
+      this.db.prepare(`UPDATE batches SET complete_at = NULL WHERE batch_id = ?`).run(batch.batchId);
       return this.hydrateBatch(params.tenantId, params.batchId);
     });
 
@@ -1128,15 +1436,16 @@ export class SqliteBffStore {
   }
 
   /**
-   * Intranet merge endpoint backing logic: checks EVERY clip & optional audio artifact strictly
-   * against `artifact_owners` for `tenantId`. Missing OR cross-tenant artifacts produce the
-   * exact same 404 `MEDIA_UNAVAILABLE` error (never leaks existence, never uses super-key fallback!).
+   * Idempotent intranet merge job with full clip/trim/transition/audio metadata persistence.
+   * Deduplicates by BOTH `(tenant, idempotencyKey)` and `(tenant, executionIntentId)`.
+   * Checks EVERY clip & audio artifact ownership strictly — missing OR foreign artifacts return
+   * the exact same `404 MEDIA_UNAVAILABLE` error (never leaks existence, never uses super-key fallback!).
    */
   createMergeJob(
     tenantId: string,
     input: MergeJobInput,
     now = Date.now(),
-  ): { ok: true; job: MergeJobRecord } | { ok: false; status: 400 | 404; code: string; message: string } {
+  ): { ok: true; job: MergeJobRecord; replayed: boolean } | { ok: false; status: 400 | 404 | 409; code: string; message: string } {
     if (input.clips.length === 0) {
       return {
         ok: false,
@@ -1146,41 +1455,167 @@ export class SqliteBffStore {
       };
     }
 
-    const allIds = [...input.clips.map((c) => c.artifactId)];
-    if (input.audioArtifactId) allIds.push(input.audioArtifactId);
-
-    const checkStmt = this.db.query<{ tenant_id: string }, [string]>(
-      `SELECT tenant_id FROM artifact_owners WHERE artifact_id = ?`,
-    );
-    for (const id of allIds) {
-      const owner = checkStmt.get(id);
-      if (!owner || owner.tenant_id !== tenantId) {
+    // Validate per-clip trim bounds & two-sided crossfade headroom
+    const durs: number[] = [];
+    for (const c of input.clips) {
+      if (!Number.isFinite(c.trimStartSec) || !Number.isFinite(c.trimEndSec) || c.trimStartSec < 0 || c.trimEndSec <= c.trimStartSec) {
         return {
           ok: false,
-          status: 404,
-          code: "MEDIA_UNAVAILABLE",
-          message: "所选素材不可用或无权访问。",
+          status: 400,
+          code: "INVALID_TIMELINE_CLIP",
+          message: `片段 ${c.clipId} 裁点 [${c.trimStartSec}–${c.trimEndSec}s] 无效。`,
+        };
+      }
+      durs.push(Number((c.trimEndSec - c.trimStartSec).toFixed(3)));
+    }
+    for (let i = 0; i < input.clips.length; i++) {
+      const c = input.clips[i]!;
+      const prevXf =
+        i > 0 && input.clips[i - 1]!.transitionType === "xfade"
+          ? Math.max(0, input.clips[i - 1]!.transitionDurationSec ?? 0)
+          : 0;
+      const nextXf =
+        i < input.clips.length - 1 && c.transitionType === "xfade"
+          ? Math.max(0, c.transitionDurationSec ?? 0)
+          : 0;
+      if (i < input.clips.length - 1 && c.transitionType === "xfade") {
+        if (nextXf <= 0 || nextXf >= durs[i]! || nextXf >= durs[i + 1]!) {
+          return {
+            ok: false,
+            status: 400,
+            code: "INVALID_TRANSITION_OVERLAP",
+            message: `片段 ${c.clipId} 与下段之间的 ${nextXf}s 叠化超出相邻片段时长。`,
+          };
+        }
+      }
+      if (prevXf + nextXf >= durs[i]!) {
+        return {
+          ok: false,
+          status: 400,
+          code: "INVALID_TRANSITION_OVERLAP",
+          message: `片段 ${c.clipId} 前后叠化总时长耗尽有效画面。`,
         };
       }
     }
 
-    const mergeJobId = nextUid("merge");
-    const outputArtifactId = nextUid("art_master");
-    const tx = this.db.transaction(() => {
+    const normalizedClips = input.clips.map((c) => ({
+      clipId: c.clipId,
+      artifactId: c.artifactId,
+      artifactVariant: c.artifactVariant,
+      trimStartSec: c.trimStartSec,
+      trimEndSec: c.trimEndSec,
+      transitionType: c.transitionType ?? "cut",
+      transitionDurationSec: c.transitionType === "xfade" ? (c.transitionDurationSec ?? 0.5) : 0,
+    }));
+    const normalizedAudio = input.audioTrack
+      ? {
+          artifactId: input.audioTrack.artifactId,
+          label: input.audioTrack.label ?? "配乐轨道",
+          startSec: input.audioTrack.startSec,
+          endSec: input.audioTrack.endSec,
+          volume: input.audioTrack.volume,
+        }
+      : null;
+    const targetFps: 24 | 25 = input.targetFps ?? 24;
+    const requestDigest = stableDigest({
+      projectId: input.projectId,
+      targetFps,
+      clips: normalizedClips,
+      audioTrack: normalizedAudio,
+    });
+
+    type MergeTxResult =
+      | { ok: true; job: MergeJobRecord; replayed: boolean }
+      | { ok: false; status: 404 | 409; code: string; message: string };
+
+    const tx = this.db.transaction((): MergeTxResult => {
+      // 1. Idempotency check
+      const existingIdem = this.db
+        .query<{ request_digest: string; target_id: string }, [string, string]>(
+          `SELECT request_digest, target_id FROM idempotency_records
+           WHERE tenant_id = ? AND op = 'merge' AND idempotency_key = ?`,
+        )
+        .get(tenantId, input.idempotencyKey);
+      if (existingIdem) {
+        if (existingIdem.request_digest !== requestDigest) {
+          return {
+            ok: false,
+            status: 409,
+            code: "IDEMPOTENCY_CONFLICT",
+            message: "同一合片幂等键被用于不同剪辑参数，已拒绝。",
+          };
+        }
+        return { ok: true, job: this.hydrateMergeJob(tenantId, existingIdem.target_id)!, replayed: true };
+      }
+
+      // 2. Execution intent deduplication
+      const existingIntent = this.db
+        .query<{ request_digest: string; target_id: string }, [string, string]>(
+          `SELECT request_digest, target_id FROM execution_intent_records
+           WHERE tenant_id = ? AND op = 'merge' AND execution_intent_id = ?`,
+        )
+        .get(tenantId, input.executionIntentId);
+      if (existingIntent) {
+        if (existingIntent.request_digest !== requestDigest) {
+          return {
+            ok: false,
+            status: 409,
+            code: "IDEMPOTENCY_CONFLICT",
+            message: "同一合片执行意图被用于不同剪辑参数，已拒绝。",
+          };
+        }
+        this.db
+          .prepare(
+            `INSERT OR IGNORE INTO idempotency_records (tenant_id, op, idempotency_key, request_digest, target_id, created_at)
+             VALUES (?, 'merge', ?, ?, ?, ?)`,
+          )
+          .run(tenantId, input.idempotencyKey, requestDigest, existingIntent.target_id, now);
+        return { ok: true, job: this.hydrateMergeJob(tenantId, existingIntent.target_id)!, replayed: true };
+      }
+
+      // 3. Per-artifact strict ownership validation (uniform 404 on missing OR cross-tenant!)
+      const allIds = [...normalizedClips.map((c) => c.artifactId)];
+      if (normalizedAudio?.artifactId) allIds.push(normalizedAudio.artifactId);
+      const checkStmt = this.db.query<{ tenant_id: string }, [string]>(
+        `SELECT tenant_id FROM artifact_owners WHERE artifact_id = ?`,
+      );
+      for (const id of allIds) {
+        const owner = checkStmt.get(id);
+        if (!owner || owner.tenant_id !== tenantId) {
+          return {
+            ok: false,
+            status: 404,
+            code: "MEDIA_UNAVAILABLE",
+            message: "所选素材不可用或无权访问。",
+          };
+        }
+      }
+
+      // 4. Create persisted merge job & owned output artifact
+      const mergeJobId = nextUid("merge");
+      const outputArtifactId = nextUid("art_master");
+      const outputPreviewUrl = "/samples/ab_enhanced_7b.jpg";
+
       this.db
         .prepare(
           `INSERT INTO merge_jobs (
-            merge_job_id, tenant_id, project_id, status, clip_artifact_ids_json,
-            audio_artifact_id, output_artifact_id, created_at
-          ) VALUES (?, ?, ?, 'succeeded', ?, ?, ?, ?)`,
+            merge_job_id, tenant_id, project_id, idempotency_key, execution_intent_id,
+            request_digest, target_fps, status, clips_json, audio_track_json,
+            output_artifact_id, output_preview_url, created_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, 'succeeded', ?, ?, ?, ?, ?)`,
         )
         .run(
           mergeJobId,
           tenantId,
           input.projectId,
-          JSON.stringify(input.clips.map((c) => c.artifactId)),
-          input.audioArtifactId ?? null,
+          input.idempotencyKey,
+          input.executionIntentId,
+          requestDigest,
+          targetFps,
+          JSON.stringify(normalizedClips),
+          normalizedAudio ? JSON.stringify(normalizedAudio) : null,
           outputArtifactId,
+          outputPreviewUrl,
           now,
         );
       this.db
@@ -1188,22 +1623,24 @@ export class SqliteBffStore {
           `INSERT INTO artifact_owners (artifact_id, tenant_id, media_kind, label, url, created_at)
            VALUES (?, ?, 'video', ?, ?, ?)`,
         )
-        .run(outputArtifactId, tenantId, `合片成片 ${mergeJobId}`, `/offline-masters/${outputArtifactId}.mp4`, now);
-    });
-    tx.immediate();
+        .run(outputArtifactId, tenantId, `合片成片 ${mergeJobId}`, outputPreviewUrl, now);
 
-    return {
-      ok: true,
-      job: {
-        mergeJobId,
-        tenantId,
-        projectId: input.projectId,
-        status: "succeeded",
-        clipArtifactIds: input.clips.map((c) => c.artifactId),
-        audioArtifactId: input.audioArtifactId ?? null,
-        outputArtifactId,
-        createdAt: now,
-      },
-    };
+      this.db
+        .prepare(
+          `INSERT INTO idempotency_records (tenant_id, op, idempotency_key, request_digest, target_id, created_at)
+           VALUES (?, 'merge', ?, ?, ?, ?)`,
+        )
+        .run(tenantId, input.idempotencyKey, requestDigest, mergeJobId, now);
+      this.db
+        .prepare(
+          `INSERT INTO execution_intent_records (tenant_id, op, execution_intent_id, request_digest, target_id, created_at)
+           VALUES (?, 'merge', ?, ?, ?, ?)`,
+        )
+        .run(tenantId, input.executionIntentId, requestDigest, mergeJobId, now);
+
+      return { ok: true, job: this.hydrateMergeJob(tenantId, mergeJobId)!, replayed: false };
+    });
+
+    return tx.immediate();
   }
 }

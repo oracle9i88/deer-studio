@@ -4,15 +4,18 @@ import {
   inspectApiKeySafely,
   type CanvasGraph,
   type ChaosMode,
+  type StandaloneEnhanceSpec,
 } from "@deer-studio/core";
 import { SqliteBffStore } from "./sqliteLedger";
 
 export interface BffServerOptions {
+  /** Runtime mode: `production` disables demo tokens and offline `/advance` test endpoint. */
+  mode?: "offline-mock" | "production";
   /** Allowed browser origins for CORS (NEVER wildcard '*' with credentials). */
   allowedOrigins?: string[];
-  /** Offline demo Bearer tokens -> tenantId mapping (NEVER logged in plaintext). */
+  /** Bearer tokens -> tenantId mapping (NEVER logged in plaintext). */
   tokenTenantMap?: Record<string, string>;
-  /** Enables deterministic `/api/batches/:id/advance` endpoint in offline test mode ONLY. */
+  /** Enables deterministic `/api/batches/:id/advance` endpoint in offline-mock mode ONLY. */
   allowOfflineTestHelpers?: boolean;
 }
 
@@ -23,22 +26,27 @@ const DEFAULT_ORIGINS = [
   "http://localhost:5178",
 ];
 
-// Explicit BYOK LLM provider whitelist (matches EngineConfigModal; prevents SSRF!)
 export const WHITELISTED_LLM_PROVIDERS = [
   { id: "default-deepseek-v4-pro", label: "DeepSeek-V4-Pro（已登记白名单集群）" },
   { id: "default-deepseek-flash", label: "DeepSeek-V4.1-Flash（已登记白名单集群）" },
   { id: "default-kimi-k31", label: "Kimi-K3.1-Pro（夜间超长文白名单集群）" },
 ] as const;
 
-// Offline M1b synthetic demo credentials ONLY — never real production keys!
+// Offline M1b synthetic demo credentials ONLY — automatically excluded when mode === "production"!
 export const OFFLINE_DEMO_TOKENS: Record<string, string> = {
   "sk-deer-alpha-demo": "tenant_alpha",
   "sk-deer-beta-demo": "tenant_beta",
 };
 
+const enhanceSpecSchema = z.object({
+  sourceArtifactId: z.string().min(1),
+  enhanceMode: z.enum(["1080p_master", "2k", "4k"]),
+});
+
 const quoteBodySchema = z.object({
   graph: z.record(z.string(), z.unknown()),
   nodeIds: z.array(z.string().min(1)).min(1),
+  enhanceSpecs: z.record(z.string(), enhanceSpecSchema).optional(),
 });
 
 const approvalBodySchema = z.object({
@@ -53,29 +61,45 @@ const submitBatchBodySchema = z.object({
   idempotencyKey: z.string().min(4).max(160),
   executionIntentId: z.string().min(1).max(128).optional(),
   nodeIds: z.array(z.string().min(1)).min(1),
+  enhanceSpecs: z.record(z.string(), enhanceSpecSchema).optional(),
   chaosMode: z
     .enum(["normal", "partial_batch_fail", "enhance_fail_keep_orig", "drop_receipt_after_accept"])
     .optional(),
 });
 
 const resolveBodySchema = z.object({
-  op: z.literal("batch"),
+  op: z.enum(["batch", "merge"]),
   idempotencyKey: z.string().min(4).max(160),
 });
 
 const mergeBodySchema = z.object({
   projectId: z.string().min(1),
+  idempotencyKey: z.string().min(4).max(160),
+  executionIntentId: z.string().min(4).max(128),
+  targetFps: z.union([z.literal(24), z.literal(25)]).optional(),
   clips: z
     .array(
       z.object({
+        clipId: z.string().min(1),
         artifactId: z.string().min(1),
+        artifactVariant: z.enum(["orig", "enhanced"]).default("orig"),
         trimStartSec: z.number().nonnegative(),
         trimEndSec: z.number().positive(),
-        transition: z.enum(["cut", "xfade"]).optional(),
+        transitionType: z.enum(["cut", "xfade"]).optional(),
+        transitionDurationSec: z.number().nonnegative().optional(),
       }),
     )
     .min(1),
-  audioArtifactId: z.string().min(1).nullable().optional(),
+  audioTrack: z
+    .object({
+      artifactId: z.string().min(1),
+      label: z.string().optional(),
+      startSec: z.number().nonnegative(),
+      endSec: z.number().positive().optional(),
+      volume: z.number().min(0).max(1),
+    })
+    .nullable()
+    .optional(),
 });
 
 const providerVerifyBodySchema = z.object({
@@ -106,12 +130,17 @@ type BffEnv = { Variables: { tenantId: string } };
  * - Zero wildcard reverse proxy (explicit route whitelist only).
  * - Tenant identity derived EXCLUSIVELY from Authorization Bearer token (never request body).
  * - Zero credential logging (no Authorization header / apiKey ever printed or stored in DB).
+ * - Production guard: `mode === "production"` strips demo tokens and disables `/advance`.
  * - SSRF guard: BYOK provider verification accepts ONLY declared provider IDs; arbitrary/private URLs rejected.
  */
 export function createBffApp(store: SqliteBffStore, options: BffServerOptions = {}) {
+  const mode = options.mode ?? "offline-mock";
   const allowedOrigins = new Set(options.allowedOrigins ?? DEFAULT_ORIGINS);
-  const tokenMap = options.tokenTenantMap ?? OFFLINE_DEMO_TOKENS;
-  const allowOfflineTestHelpers = options.allowOfflineTestHelpers ?? true;
+  const tokenMap =
+    mode === "production"
+      ? (options.tokenTenantMap ?? {})
+      : (options.tokenTenantMap ?? OFFLINE_DEMO_TOKENS);
+  const allowOfflineTestHelpers = mode === "production" ? false : (options.allowOfflineTestHelpers ?? true);
 
   const app = new Hono<BffEnv>();
 
@@ -141,9 +170,9 @@ export function createBffApp(store: SqliteBffStore, options: BffServerOptions = 
     c.json({
       ok: true,
       service: "deer-studio-bff",
-      mode: "offline-mock",
+      mode,
       storage: "sqlite-wal",
-      version: "0.1.0-m1b-offline",
+      version: "0.2.0-m1b-offline",
     }),
   );
 
@@ -177,6 +206,7 @@ export function createBffApp(store: SqliteBffStore, options: BffServerOptions = 
   app.use("/api/batches/*", requireTenant);
   app.use("/api/jobs/resolve", requireTenant);
   app.use("/api/merge/jobs", requireTenant);
+  app.use("/api/merge/jobs/*", requireTenant);
   app.use("/api/providers/verify", requireTenant);
 
   app.get("/api/usage", (c) => {
@@ -207,6 +237,7 @@ export function createBffApp(store: SqliteBffStore, options: BffServerOptions = 
       graph: parsed.data.graph as unknown as CanvasGraph,
       nodeIds: parsed.data.nodeIds,
       tenantId,
+      enhanceSpecs: parsed.data.enhanceSpecs as Record<string, StandaloneEnhanceSpec> | undefined,
     });
     if (!res.ok) {
       const httpStatus =
@@ -255,7 +286,8 @@ export function createBffApp(store: SqliteBffStore, options: BffServerOptions = 
       idempotencyKey: parsed.data.idempotencyKey,
       executionIntentId: parsed.data.executionIntentId,
       nodeIds: parsed.data.nodeIds,
-      chaosMode: parsed.data.chaosMode as ChaosMode | undefined,
+      enhanceSpecs: parsed.data.enhanceSpecs as Record<string, StandaloneEnhanceSpec> | undefined,
+      chaosMode: mode === "production" ? "normal" : (parsed.data.chaosMode as ChaosMode | undefined),
     });
     if (!res.ok) {
       const httpStatus = res.error.code === "RECEIPT_DROPPED_SIMULATED" ? 503 : res.error.status;
@@ -313,13 +345,23 @@ export function createBffApp(store: SqliteBffStore, options: BffServerOptions = 
     const raw = await c.req.json().catch(() => null);
     const parsed = mergeBodySchema.safeParse(raw);
     if (!parsed.success) {
-      return c.json({ ok: false, code: "INVALID_REQUEST", message: "合片请求参数无效。" }, 400);
+      return c.json({ ok: false, code: "INVALID_REQUEST", message: "合片请求参数无效或缺少幂等/意图标识。" }, 400);
     }
     const res = store.createMergeJob(tenantId, parsed.data);
     if (!res.ok) {
       return c.json({ ok: false, code: res.code, message: res.message }, res.status);
     }
-    return c.json({ ok: true, job: res.job }, 201);
+    return c.json({ ok: true, job: res.job, replayed: res.replayed }, res.replayed ? 200 : 201);
+  });
+
+  app.get("/api/merge/jobs/:mergeJobId", (c) => {
+    const tenantId = c.get("tenantId");
+    const mergeJobId = c.req.param("mergeJobId");
+    const job = store.getMergeJob(tenantId, mergeJobId);
+    if (!job) {
+      return c.json({ ok: false, code: "MERGE_JOB_NOT_FOUND", message: "合片任务不存在或无权访问。" }, 404);
+    }
+    return c.json({ ok: true, job });
   });
 
   // Strict BYOK SSRF-safe whitelist provider check (zero arbitrary URL proxy, zero key logging!)
@@ -365,7 +407,7 @@ export function createBffApp(store: SqliteBffStore, options: BffServerOptions = 
     }
     return c.json({
       ok: true,
-      mode: "offline-mock",
+      mode,
       providerId: provider.id,
       providerLabel: provider.label,
       maskedPreview: inspected.maskedPreview,

@@ -1,11 +1,12 @@
 import {
+  computeBatchRequestDigest,
   DEFAULT_CAPABILITIES,
   evaluateBatchQuote,
   formatUnits,
-  stableDigest,
   UNIT_WEIGHTED_MS,
   type QuoteError,
   type ServerQuote,
+  type StandaloneEnhanceSpec,
 } from "./pricing";
 import type {
   CanvasGraph,
@@ -71,6 +72,7 @@ export interface AcceptedBatch {
     status: RunStatus;
     resolvedRoute: string;
     resolvedModel: string;
+    sourceArtifactId?: string;
     reservations: FeeReservation[];
     artifactIds: { orig?: string; enhanced?: string };
     previewUrls?: { orig?: string; enhanced?: string };
@@ -112,6 +114,8 @@ export interface SubmitBatchError {
     | "QUOTE_TOKEN_MISMATCH"
     | "INSUFFICIENT_QUOTA"
     | "IDEMPOTENCY_CONFLICT"
+    | "EXECUTION_INTENT_MISMATCH"
+    | "SOURCE_ARTIFACT_UNAVAILABLE"
     | "RECEIPT_DROPPED_SIMULATED";
   message: string;
   existingBatchId?: string;
@@ -249,6 +253,7 @@ export class MockStudioGateway {
     graph: CanvasGraph;
     nodeIds: string[];
     tenantId: string;
+    enhanceSpecs?: Record<string, StandaloneEnhanceSpec>;
     now?: number;
     ttlMs?: number;
   }): { ok: true; quote: ServerQuote } | { ok: false; error: QuoteError } {
@@ -335,28 +340,20 @@ export class MockStudioGateway {
     idempotencyKey: string;
     executionIntentId?: string;
     nodeIds: string[];
+    enhanceSpecs?: Record<string, StandaloneEnhanceSpec>;
     now?: number;
     chaosMode?: ChaosMode;
   }): { ok: true; batch: AcceptedBatch } | { ok: false; error: SubmitBatchError } {
     const now = params.now ?? Date.now();
     const opKey = `${params.tenantId}::batch::${params.idempotencyKey}`;
 
-    const freshQuoteRes = evaluateBatchQuote({
+    const requestDigest = computeBatchRequestDigest({
       graph: params.graph,
       nodeIds: params.nodeIds,
-      tenantId: params.tenantId,
-      capabilities: this.capabilities,
-      now,
-    });
-    const requestDigest = stableDigest({
-      projectId: params.graph.projectId,
-      nodeIds: [...params.nodeIds].sort(),
-      itemDigests: freshQuoteRes.ok
-        ? freshQuoteRes.quote.items.map((i) => ({ n: i.nodeId, d: i.inputDigest, r: i.resolvedRoute }))
-        : "invalid",
+      enhanceSpecs: params.enhanceSpecs,
     });
 
-    // 1. Idempotency check FIRST (even if original quote has expired or priceVersion changed!)
+    // 1. Idempotency check FIRST (depends ONLY on frozen inputs — NEVER on current price table!)
     const existingIdem = this.idempotencyIndex.get(opKey);
     if (existingIdem) {
       if (existingIdem.requestDigest !== requestDigest) {
@@ -373,9 +370,24 @@ export class MockStudioGateway {
       return { ok: true, batch: structuredClone(existingBatch) };
     }
 
-    // 1b. Cross-tab shared executionIntentId check (two tabs creating separate quotes for the same intent)
+    // 1b. Strict approval-vs-submit executionIntentId match BEFORE deduplication/consumption
     const approvalPreview = params.approvalId ? this.approvals.get(params.approvalId) : undefined;
-    const intentId = params.executionIntentId?.trim() || approvalPreview?.executionIntentId || "";
+    if (
+      approvalPreview &&
+      params.executionIntentId?.trim() &&
+      params.executionIntentId.trim() !== approvalPreview.executionIntentId
+    ) {
+      return {
+        ok: false,
+        error: {
+          status: 409,
+          code: "EXECUTION_INTENT_MISMATCH",
+          message: "提交的执行意图与审批单绑定的执行意图不一致，已拒绝执行。",
+        },
+      };
+    }
+
+    const intentId = approvalPreview?.executionIntentId || params.executionIntentId?.trim() || "";
     if (intentId) {
       const intentKey = `${params.tenantId}::${intentId}`;
       const existingIntent = this.intentIndex.get(intentKey);
@@ -469,11 +481,36 @@ export class MockStudioGateway {
       };
     }
 
+    const freshQuoteRes = evaluateBatchQuote({
+      graph: params.graph,
+      nodeIds: params.nodeIds,
+      tenantId: params.tenantId,
+      enhanceSpecs: params.enhanceSpecs,
+      capabilities: this.capabilities,
+      now,
+    });
     if (!freshQuoteRes.ok) {
       return {
         ok: false,
         error: { status: 400, code: "APPROVAL_INPUT_CHANGED", message: freshQuoteRes.error.message },
       };
+    }
+
+    // Verify standalone enhance sourceArtifactId ownership before reserving quota
+    for (const item of freshQuoteRes.quote.items) {
+      if (item.sourceArtifactId) {
+        const owner = this.artifactOwners.get(item.sourceArtifactId);
+        if (!owner || owner.tenantId !== params.tenantId) {
+          return {
+            ok: false,
+            error: {
+              status: 403,
+              code: "SOURCE_ARTIFACT_UNAVAILABLE",
+              message: `节点「${item.nodeTitle}」引用的原片产物 (${item.sourceArtifactId}) 不可用或无权访问。`,
+            },
+          };
+        }
+      }
     }
 
     // Re-verify priceVersion, per-item inputDigest, per-item resolvedRoute, and total cost cap!
@@ -582,8 +619,9 @@ export class MockStudioGateway {
         status: "queued",
         resolvedRoute: item.resolvedRoute,
         resolvedModel: item.resolvedModel,
+        sourceArtifactId: item.sourceArtifactId,
         reservations,
-        artifactIds: {},
+        artifactIds: item.sourceArtifactId ? { orig: item.sourceArtifactId } : {},
       });
     }
 
@@ -709,6 +747,38 @@ export class MockStudioGateway {
         for (const res of job.reservations) {
           this.transitionReservation(batch.tenantId, job.jobId, res, "released", now);
         }
+        return;
+      }
+
+      // Standalone enhance-only job: NEVER regenerate original artifactId! Preserve exact orig!
+      if (job.op === "enhance" && job.sourceArtifactId) {
+        const origOwner = this.artifactOwners.get(job.sourceArtifactId);
+        const origUrl = origOwner?.url ?? "/samples/ab_orig_draft.jpg";
+        job.artifactIds.orig = job.sourceArtifactId;
+        job.previewUrls = { orig: origUrl };
+
+        if (chaosMode === "enhance_fail_keep_orig") {
+          for (const res of job.reservations) {
+            this.transitionReservation(batch.tenantId, job.jobId, res, "released", now);
+          }
+          job.status = "succeeded";
+          job.error = "原片保持不变；本次单独精修再次失败，精修费用已全额释放退回。";
+          return;
+        }
+
+        const enhId = `art_enh_${job.jobId}`;
+        this.artifactOwners.set(enhId, {
+          tenantId: batch.tenantId,
+          mediaKind: "video",
+          label: `${job.nodeAlias} SeedVR2-7B-Sharp 独立精修`,
+          url: "/samples/ab_enhanced_7b.jpg",
+        });
+        job.artifactIds.enhanced = enhId;
+        job.previewUrls.enhanced = "/samples/ab_enhanced_7b.jpg";
+        for (const res of job.reservations) {
+          this.transitionReservation(batch.tenantId, job.jobId, res, "settled", now);
+        }
+        job.status = "succeeded";
         return;
       }
 

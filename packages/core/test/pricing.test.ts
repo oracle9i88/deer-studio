@@ -294,4 +294,48 @@ describe("Integer weightedMs pricing and routing (Codex Round-1 & Round-2 invari
     expect(qEmpty.ok).toBe(false);
     if (!qEmpty.ok) expect(qEmpty.error.code).toBe("EMPTY_TIMELINE");
   });
+
+  test("Rejects out-of-bounds clip trims, two-sided crossfade overflow, and missing enhanced artifact variant; quotes standalone enhance at exact 7,500 wms (0.25 支)", () => {
+    // 1. Out-of-bounds trimEndSec (10s > 5s source) rejected
+    const gTrim = createDemoClayStoryboard(1000);
+    gTrim.timeline.clips[0]!.trimEndSec = 10;
+    const qTrim = evaluateBatchQuote({ graph: gTrim, nodeIds: ["n_master"], tenantId: "tenant_alpha" });
+    expect(qTrim.ok).toBe(false);
+    if (!qTrim.ok) expect(qTrim.error.code).toBe("INVALID_TIMELINE_CLIP");
+
+    // 2. Crossfade 1.0s into a 0.5s tail clip rejected (two-sided headroom check!)
+    const gXf = createDemoClayStoryboard(1000);
+    gXf.timeline.clips[1]!.transitionAfter = { type: "xfade", durationSec: 1.0 };
+    gXf.timeline.clips[2]!.trimStartSec = 0;
+    gXf.timeline.clips[2]!.trimEndSec = 0.5;
+    const qXf = evaluateBatchQuote({ graph: gXf, nodeIds: ["n_master"], tenantId: "tenant_alpha" });
+    expect(qXf.ok).toBe(false);
+    if (!qXf.ok) expect(qXf.error.code).toBe("INVALID_TRANSITION_OVERLAP");
+
+    // 3. Clip requesting 'enhanced' variant when node has NO enhanced artifact rejected
+    const gNoEnh = createDemoClayStoryboard(1000);
+    const vid2 = gNoEnh.nodes.find((n) => n.id === "n_vid2")!;
+    vid2.enhancedPreviewUrl = undefined;
+    gNoEnh.timeline.clips[1]!.artifactVariant = "enhanced";
+    const qNoEnh = evaluateBatchQuote({ graph: gNoEnh, nodeIds: ["n_master"], tenantId: "tenant_alpha" });
+    expect(qNoEnh.ok).toBe(false);
+    if (!qNoEnh.ok) expect(qNoEnh.error.code).toBe("MISSING_ENHANCED_ARTIFACT");
+
+    // 4. Standalone enhance-only retry on existing orig artifact quotes EXACT 7,500 wms (0.25 支), base = 0
+    const gEnh = createDemoClayStoryboard(1000);
+    const qEnh = evaluateBatchQuote({
+      graph: gEnh,
+      nodeIds: ["n_vid2"],
+      tenantId: "tenant_alpha",
+      enhanceSpecs: { n_vid2: { sourceArtifactId: "art_orig_existing_123", enhanceMode: "4k" } },
+    });
+    expect(qEnh.ok).toBe(true);
+    if (qEnh.ok) {
+      expect(qEnh.quote.totalWeightedMs).toBe(7_500);
+      expect(qEnh.quote.displayUnits).toBe("0.25");
+      expect(qEnh.quote.items[0]!.op).toBe("enhance");
+      expect(qEnh.quote.items[0]!.baseWeightedMs).toBe(0);
+      expect(qEnh.quote.items[0]!.sourceArtifactId).toBe("art_orig_existing_123");
+    }
+  });
 });
