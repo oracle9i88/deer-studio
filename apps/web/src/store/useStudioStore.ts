@@ -221,6 +221,10 @@ export interface StudioState {
 let syncSubmitLock = false;
 let toastTimer: ReturnType<typeof setTimeout> | null = null;
 let pollTimers = new Map<string, ReturnType<typeof setTimeout>>();
+// Per-tab rapid typing coordinator: prevents same-tab keystrokes from racing each other in IndexedDB
+// while preserving genuine cross-tab conflict detection!
+const localNodeEditSeq = new Map<string, number>();
+const localNodeCommittedTs = new Map<string, number>();
 
 function clearPollTimers() {
   for (const t of pollTimers.values()) clearTimeout(t);
@@ -860,6 +864,10 @@ export const useStudioStore = create<StudioState>((set, get) => {
       const { graph, runs, tenantId } = get();
       const target = graph.nodes.find((n) => n.id === nodeId);
       if (!target) return;
+      const editKey = `${tenantId}:${graph.projectId}:${nodeId}`;
+      const mySeq = (localNodeEditSeq.get(editKey) ?? 0) + 1;
+      localNodeEditSeq.set(editKey, mySeq);
+
       const expectedNodeUpdatedAt = target.updatedAt;
       const optimistic = structuredClone(graph);
       const optTarget = optimistic.nodes.find((n) => n.id === nodeId)!;
@@ -868,10 +876,10 @@ export const useStudioStore = create<StudioState>((set, get) => {
         ...(optTarget.config as unknown as Record<string, unknown>),
         ...patch,
       } as unknown as CanvasNode["config"];
-      optTarget.updatedAt = Date.now();
+      optTarget.updatedAt = Math.max(Date.now(), target.updatedAt + 1);
       optimistic.revision += 1;
       optimistic.contentRevision += 1;
-      optimistic.updatedAt = Date.now();
+      optimistic.updatedAt = optTarget.updatedAt;
 
       set({
         graph: optimistic,
@@ -890,8 +898,9 @@ export const useStudioStore = create<StudioState>((set, get) => {
         mutate: (latest, now) => {
           const t = latest.nodes.find((n) => n.id === nodeId);
           if (!t) return { reject: "目标节点已被另一标签页删除，已同步最新工程。" };
-          // If ANOTHER tab specifically edited THIS SAME node concurrently, surface conflict rather than overwriting!
-          if (latest.revision > graph.revision && t.updatedAt > expectedNodeUpdatedAt) {
+          // Only treat as a cross-tab conflict if another tab (NOT our own rapid typing queue) modified this node!
+          const writtenByThisTab = localNodeCommittedTs.get(editKey) === t.updatedAt;
+          if (!writtenByThisTab && latest.revision > graph.revision && t.updatedAt > expectedNodeUpdatedAt) {
             return { reject: `节点「${t.title}」已在另一标签页被修改，已为您同步最新内容。` };
           }
           if (title !== undefined) t.title = title;
@@ -899,11 +908,15 @@ export const useStudioStore = create<StudioState>((set, get) => {
             ...(t.config as unknown as Record<string, unknown>),
             ...patch,
           } as unknown as CanvasNode["config"];
-          t.updatedAt = now;
+          const committedAt = Math.max(now, t.updatedAt + 1);
+          t.updatedAt = committedAt;
+          localNodeCommittedTs.set(editKey, committedAt);
           return latest;
         },
       }).then((res) => {
         if (get().graph.projectId !== graph.projectId || get().tenantId !== tenantId) return;
+        // Skip stale intermediate keystroke responses so fast mobile typing NEVER rewinds the textarea!
+        if (localNodeEditSeq.get(editKey) !== mySeq) return;
         if (res.ok) {
           set({ graph: res.graph, runs: refreshRunStaleness(res.graph, get().runs) });
         } else {
