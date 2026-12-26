@@ -86,6 +86,13 @@ export interface QuoteLineItem {
   baseWeightedMs: number;
   enhanceWeightedMs: number;
   totalWeightedMs: number;
+  /** Optional transparent duration breakdown for master merge/enhance billing. */
+  durationNote?: {
+    inputTotalSec: number;
+    outputRenderedSec: number;
+    outputFrames: number;
+    derivedRatios: AspectRatio[];
+  };
   feeBreakdown: Array<{
     feeKind: "image" | "video_base" | "enhance" | "merge";
     label: string;
@@ -112,6 +119,8 @@ export interface QuoteError {
     | "DISALLOWED_REF_PLUS_FL2VA"
     | "ROUTE_UNAVAILABLE"
     | "UNVERIFIED_ENHANCE_RATIO"
+    | "EMPTY_TIMELINE"
+    | "MISSING_SOURCE_CLIP"
     | "INVALID_NODE_OP"
     | "EMPTY_BATCH";
   nodeId?: string;
@@ -395,25 +404,105 @@ export function evaluateBatchQuote(params: {
 
     if (node.kind === "master") {
       const cfg = node.config as MasterNodeConfig;
-      const clipSec = params.graph.timeline.clips.reduce(
-        (acc, c) => acc + Math.max(1, Math.round(c.trimEndSec - c.trimStartSec)),
-        0,
-      );
-      const enhWms =
-        cfg.enhanceMode === "none"
-          ? 0
-          : clipSec * (STANDALONE_ENHANCE_MS_PER_SEC[cfg.enhanceMode] ?? 0);
-      if (cfg.enhanceMode !== "none") {
-        const enhanceErr = validateEnhanceRatio(cfg.enhanceMode, "16:9", capabilities, node.id);
-        if (enhanceErr) return { ok: false, error: enhanceErr };
+      const clips = params.graph.timeline.clips;
+      if (clips.length === 0) {
+        return {
+          ok: false,
+          error: {
+            code: "EMPTY_TIMELINE",
+            nodeId: node.id,
+            message: "时间线为空，请先添加至少 1 段可用视频片段再询价合片或精修。",
+          },
+        };
       }
+
+      // Derive actual source ratios & validate every referenced clip exists
+      const derivedRatios = new Set<AspectRatio>();
+      let inputTotalSec = 0;
+      let overlapTotalSec = 0;
+
+      for (let cIdx = 0; cIdx < clips.length; cIdx++) {
+        const clip = clips[cIdx]!;
+        const srcNode = nodeMap.get(clip.sourceNodeId);
+        if (!srcNode) {
+          return {
+            ok: false,
+            error: {
+              code: "MISSING_SOURCE_CLIP",
+              nodeId: node.id,
+              message: `时间线片段「${clip.label}」引用的源节点 (${clip.sourceNodeId}) 不存在或已删除，无法询价。`,
+            },
+          };
+        }
+        const clipDur = clip.trimEndSec - clip.trimStartSec;
+        if (clipDur <= 0) {
+          return {
+            ok: false,
+            error: {
+              code: "MISSING_SOURCE_CLIP",
+              nodeId: node.id,
+              message: `时间线片段「${clip.label}」的有效裁切时长必须大于 0 秒。`,
+            },
+          };
+        }
+        inputTotalSec += clipDur;
+        if (cIdx < clips.length - 1 && clip.transitionAfter.type === "xfade") {
+          const xfade = Math.max(0, clip.transitionAfter.durationSec);
+          if (xfade > 0 && clipDur <= 2 * xfade) {
+            return {
+              ok: false,
+              error: {
+                code: "MISSING_SOURCE_CLIP",
+                nodeId: node.id,
+                message: `片段「${clip.label}」时长 (${clipDur.toFixed(1)}s) 不足以承载 ${xfade}s 叠化转场。`,
+              },
+            };
+          }
+          overlapTotalSec += xfade;
+        }
+
+        if (srcNode.kind === "video") {
+          derivedRatios.add((srcNode.config as VideoNodeConfig).ratio);
+        } else if (srcNode.kind === "image") {
+          derivedRatios.add((srcNode.config as ImageNodeConfig).ratio);
+        } else {
+          derivedRatios.add("16:9");
+        }
+      }
+
+      const ratioList = [...derivedRatios];
+      if (cfg.enhanceMode !== "none") {
+        // Validate EVERY derived ratio against capabilities.enhance.verifiedRatios (fixes P0 #6!)
+        for (const r of ratioList) {
+          const enhanceErr = validateEnhanceRatio(cfg.enhanceMode, r, capabilities, node.id);
+          if (enhanceErr) return { ok: false, error: enhanceErr };
+        }
+      }
+
+      // Bill post-merge enhance strictly on exact rendered output duration (e.g., 3x5s - 2x0.5s = 14s = 336 frames @ 24fps)
+      const outputRenderedSec = Math.max(0.5, Number((inputTotalSec - overlapTotalSec).toFixed(3)));
+      const outputFrames = Math.round(outputRenderedSec * cfg.targetFps);
+      const billedOutputMs = Math.round(outputRenderedSec * 1000);
+      // Integer weightedMs: (billedOutputMs * ratePerSec) / 1000 — exact integer for 0.5s increments!
+      const enhRatePerSec = STANDALONE_ENHANCE_MS_PER_SEC[cfg.enhanceMode] ?? 0;
+      const enhWms = cfg.enhanceMode === "none" ? 0 : Math.round((billedOutputMs * enhRatePerSec) / 1000);
+
+      const mixedRatioNote =
+        ratioList.length > 1
+          ? `检测到混合画幅（${ratioList.join(" / ")}），合片将统一居中适配首个画幅 ${ratioList[0]}`
+          : undefined;
+
       const feeBreakdown: QuoteLineItem["feeBreakdown"] = [
-        { feeKind: "merge", label: `多段合片 (${params.graph.timeline.clips.length} 段)`, weightedMs: 0 },
+        {
+          feeKind: "merge",
+          label: `多段叠化合片（输入 ${inputTotalSec.toFixed(1)}s → 输出 ${outputRenderedSec.toFixed(1)}s / ${outputFrames} 帧 @ ${cfg.targetFps}fps）`,
+          weightedMs: 0,
+        },
       ];
       if (enhWms > 0) {
         feeBreakdown.push({
           feeKind: "enhance",
-          label: `独立精修 ${capabilities.enhance.modelName} (${cfg.enhanceMode})`,
+          label: `独立精修 ${capabilities.enhance.modelName} (${cfg.enhanceMode} · 按输出 ${outputRenderedSec.toFixed(1)}s 计费)`,
           weightedMs: enhWms,
         });
       }
@@ -425,11 +514,18 @@ export function evaluateBatchQuote(params: {
         requestedRoute: "master",
         resolvedRoute: enhWms > 0 ? "master+enhance" : "master",
         resolvedModel: enhWms > 0 ? capabilities.enhance.modelName : "ffmpeg-merge",
-        routeChanged: false,
+        routeChanged: Boolean(mixedRatioNote),
+        routeChangeReason: mixedRatioNote,
         inputDigest,
         baseWeightedMs: 0,
         enhanceWeightedMs: enhWms,
         totalWeightedMs: enhWms,
+        durationNote: {
+          inputTotalSec,
+          outputRenderedSec,
+          outputFrames,
+          derivedRatios: ratioList,
+        },
         feeBreakdown,
       });
       continue;

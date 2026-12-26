@@ -443,6 +443,39 @@ export function validateAndApplyPlanOps(
 }
 
 /**
+ * Enforces the Codex Director single-repair contract:
+ * 1) Validate first payload; if valid, return immediately.
+ * 2) If invalid, call `repairOnce(issues)` AT MOST ONCE with only `{ index, field, reason, allowedValues }`.
+ * 3) Validate repaired payload; if still invalid, return failure cleanly (NEVER auto-apply!).
+ */
+export function validatePlanWithSingleRepair(
+  graph: CanvasGraph,
+  initialPayload: unknown,
+  repairOnce: (issues: PlanRepairIssue[]) => unknown,
+  now = Date.now(),
+): {
+  ok: boolean;
+  repaired: boolean;
+  attempts: number;
+  result: PlanValidationResult;
+  firstIssues?: PlanRepairIssue[];
+} {
+  const first = validateAndApplyPlanOps(graph, initialPayload, now);
+  if (first.ok) {
+    return { ok: true, repaired: false, attempts: 1, result: first };
+  }
+  const repairedPayload = repairOnce(first.issues ?? []);
+  const second = validateAndApplyPlanOps(graph, repairedPayload, now);
+  return {
+    ok: second.ok,
+    repaired: second.ok,
+    attempts: 2,
+    result: second,
+    firstIssues: first.issues,
+  };
+}
+
+/**
  * Expands selected cells of a 2x2 storyboard grid node into independent 1080p keyframe nodes
  * referencing the grid node (never hard-cropping).
  */

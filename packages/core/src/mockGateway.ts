@@ -17,14 +17,17 @@ import type {
 
 export interface ApprovalRecord {
   approvalId: string;
+  executionIntentId: string;
   tenantId: string;
   projectId: string;
   contentRevision: number;
+  priceVersion: string;
   quoteId: string;
   quoteToken: string;
   totalWeightedMs: number;
   maxWeightedMs: number;
   itemDigests: Record<string, string>; // nodeId -> inputDigest
+  itemRoutes: Record<string, string>;  // nodeId -> resolvedRoute
   expiresAt: number;
   consumed: boolean;
   consumedBatchId?: string;
@@ -53,9 +56,12 @@ export interface TenantAccountState {
 export interface AcceptedBatch {
   batchId: string;
   approvalId: string;
+  executionIntentId: string;
   tenantId: string;
+  projectId: string;
   idempotencyKey: string;
   requestDigest: string;
+  priceVersion: string;
   jobs: Array<{
     jobId: string;
     upstreamId: string;
@@ -71,6 +77,19 @@ export interface AcceptedBatch {
     error?: string;
   }>;
   createdAt: number;
+}
+
+export interface SerializedGatewaySnapshot {
+  version: 1;
+  tenants: TenantAccountState[];
+  quotes: ServerQuote[];
+  approvals: ApprovalRecord[];
+  batches: AcceptedBatch[];
+  idempotencyIndex: Array<{ key: string; batchId: string; requestDigest: string }>;
+  intentIndex: Array<{ key: string; batchId: string; requestDigest: string }>;
+  ledger: LedgerEntry[];
+  terminalReservationOutcome: Array<{ reservationId: string; outcome: "settled" | "released" }>;
+  artifactOwners: Array<{ artifactId: string; tenantId: string; mediaKind: string; label: string; url: string }>;
 }
 
 export type ChaosMode =
@@ -121,11 +140,67 @@ export class MockStudioGateway {
   private batches = new Map<string, AcceptedBatch>();
   /** Key: `${tenantId}::${op}::${idempotencyKey}` -> batchId */
   private idempotencyIndex = new Map<string, { batchId: string; requestDigest: string }>();
+  /** Key: `${tenantId}::${executionIntentId}` -> batchId (prevents cross-tab duplicate execution of same intent!) */
+  private intentIndex = new Map<string, { batchId: string; requestDigest: string }>();
   private ledger: LedgerEntry[] = [];
   /** Enforces Codex Round-2 exclusive terminal invariant: at most one settled/released per reservationId. */
   private terminalReservationOutcome = new Map<string, "settled" | "released">();
   private artifactOwners = new Map<string, { tenantId: string; mediaKind: string; label: string; url: string }>();
-  private seq = 1;
+
+  private nextUid(prefix: string): string {
+    const raw =
+      typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+        ? crypto.randomUUID().replace(/-/g, "").slice(0, 14)
+        : `${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
+    return `${prefix}_${raw}`;
+  }
+
+  exportSnapshot(): SerializedGatewaySnapshot {
+    return {
+      version: 1,
+      tenants: [...this.tenants.values()].map((t) => ({ ...t })),
+      quotes: [...this.quotes.values()].map((q) => structuredClone(q)),
+      approvals: [...this.approvals.values()].map((a) => structuredClone(a)),
+      batches: [...this.batches.values()].map((b) => structuredClone(b)),
+      idempotencyIndex: [...this.idempotencyIndex.entries()].map(([key, v]) => ({ key, ...v })),
+      intentIndex: [...this.intentIndex.entries()].map(([key, v]) => ({ key, ...v })),
+      ledger: this.ledger.map((l) => ({ ...l })),
+      terminalReservationOutcome: [...this.terminalReservationOutcome.entries()].map(
+        ([reservationId, outcome]) => ({ reservationId, outcome }),
+      ),
+      artifactOwners: [...this.artifactOwners.entries()].map(([artifactId, v]) => ({ artifactId, ...v })),
+    };
+  }
+
+  importSnapshot(snap: SerializedGatewaySnapshot): void {
+    if (!snap || snap.version !== 1) return;
+    this.tenants = new Map(snap.tenants.map((t) => [t.tenantId, { ...t }]));
+    this.quotes = new Map(snap.quotes.map((q) => [q.quoteId, structuredClone(q)]));
+    this.approvals = new Map(snap.approvals.map((a) => [a.approvalId, structuredClone(a)]));
+    this.batches = new Map(snap.batches.map((b) => [b.batchId, structuredClone(b)]));
+    this.idempotencyIndex = new Map(
+      snap.idempotencyIndex.map((r) => [r.key, { batchId: r.batchId, requestDigest: r.requestDigest }]),
+    );
+    this.intentIndex = new Map(
+      (snap.intentIndex ?? []).map((r) => [r.key, { batchId: r.batchId, requestDigest: r.requestDigest }]),
+    );
+    this.ledger = snap.ledger.map((l) => ({ ...l }));
+    this.terminalReservationOutcome = new Map(
+      snap.terminalReservationOutcome.map((r) => [r.reservationId, r.outcome]),
+    );
+    this.artifactOwners = new Map(
+      snap.artifactOwners.map((r) => [
+        r.artifactId,
+        { tenantId: r.tenantId, mediaKind: r.mediaKind, label: r.label, url: r.url },
+      ]),
+    );
+  }
+
+  getBatch(tenantId: string, batchId: string): AcceptedBatch | null {
+    const b = this.batches.get(batchId);
+    if (!b || b.tenantId !== tenantId) return null;
+    return structuredClone(b);
+  }
 
   constructor() {
     this.registerTenant({
@@ -194,6 +269,7 @@ export class MockStudioGateway {
   approveQuote(params: {
     quoteId: string;
     tenantId: string;
+    executionIntentId?: string;
     now?: number;
   }): { ok: true; approval: ApprovalRecord } | { ok: false; error: SubmitBatchError } {
     const now = params.now ?? Date.now();
@@ -216,19 +292,27 @@ export class MockStudioGateway {
         error: { status: 410, code: "APPROVAL_EXPIRED", message: "报价已过期，请重新询价确认。" },
       };
     }
-    const approvalId = `apr_${(this.seq++).toString(36)}_${stableDigest({ q: quote.quoteId, now }).slice(0, 8)}`;
+    const approvalId = this.nextUid("apr");
+    const executionIntentId = params.executionIntentId?.trim() || this.nextUid("intent");
     const itemDigests: Record<string, string> = {};
-    for (const item of quote.items) itemDigests[item.nodeId] = item.inputDigest;
+    const itemRoutes: Record<string, string> = {};
+    for (const item of quote.items) {
+      itemDigests[item.nodeId] = item.inputDigest;
+      itemRoutes[item.nodeId] = item.resolvedRoute;
+    }
     const approval: ApprovalRecord = {
       approvalId,
+      executionIntentId,
       tenantId: quote.tenantId,
       projectId: quote.projectId,
       contentRevision: quote.contentRevision,
+      priceVersion: quote.priceVersion,
       quoteId: quote.quoteId,
       quoteToken: quote.quoteToken,
       totalWeightedMs: quote.totalWeightedMs,
       maxWeightedMs: quote.totalWeightedMs,
       itemDigests,
+      itemRoutes,
       expiresAt: quote.expiresAt,
       consumed: false,
       createdAt: now,
@@ -238,9 +322,10 @@ export class MockStudioGateway {
   }
 
   /**
-   * Atomic acceptance: verifies idempotency first (returns original batch even if quote expired!),
-   * then validates mandatory approval + current graph/digests + quota + single consumption,
-   * writes reservations + job IDs + upstreamIds BEFORE invoking inference.
+   * Atomic acceptance: verifies idempotency & executionIntentId first (returns original batch even
+   * if quote expired or priceVersion changed!), then validates mandatory approval + current
+   * graph/digests/routes/priceVersion + quota + single consumption, writing reservations + unique
+   * jobIds + upstreamIds BEFORE invoking inference.
    */
   submitBatch(params: {
     graph: CanvasGraph;
@@ -248,6 +333,7 @@ export class MockStudioGateway {
     approvalId: string;
     quoteToken: string;
     idempotencyKey: string;
+    executionIntentId?: string;
     nodeIds: string[];
     now?: number;
     chaosMode?: ChaosMode;
@@ -270,7 +356,7 @@ export class MockStudioGateway {
         : "invalid",
     });
 
-    // 1. Idempotency check FIRST (even if original quote has since expired!)
+    // 1. Idempotency check FIRST (even if original quote has expired or priceVersion changed!)
     const existingIdem = this.idempotencyIndex.get(opKey);
     if (existingIdem) {
       if (existingIdem.requestDigest !== requestDigest) {
@@ -285,6 +371,29 @@ export class MockStudioGateway {
       }
       const existingBatch = this.batches.get(existingIdem.batchId)!;
       return { ok: true, batch: structuredClone(existingBatch) };
+    }
+
+    // 1b. Cross-tab shared executionIntentId check (two tabs creating separate quotes for the same intent)
+    const approvalPreview = params.approvalId ? this.approvals.get(params.approvalId) : undefined;
+    const intentId = params.executionIntentId?.trim() || approvalPreview?.executionIntentId || "";
+    if (intentId) {
+      const intentKey = `${params.tenantId}::${intentId}`;
+      const existingIntent = this.intentIndex.get(intentKey);
+      if (existingIntent) {
+        if (existingIntent.requestDigest !== requestDigest) {
+          return {
+            ok: false,
+            error: {
+              status: 409,
+              code: "IDEMPOTENCY_CONFLICT",
+              message: "同一执行意图被用于不同输入参数，已拒绝以防重复或错扣。",
+            },
+          };
+        }
+        const priorBatch = this.batches.get(existingIntent.batchId)!;
+        this.idempotencyIndex.set(opKey, { batchId: priorBatch.batchId, requestDigest });
+        return { ok: true, batch: structuredClone(priorBatch) };
+      }
     }
 
     // 2. Mandatory approval validation
@@ -311,7 +420,6 @@ export class MockStudioGateway {
     if (approval.consumed && approval.consumedBatchId) {
       const prior = this.batches.get(approval.consumedBatchId)!;
       if (prior.requestDigest === requestDigest && approval.tenantId === params.tenantId) {
-        // Bind this tab's idempotencyKey to the already-created batch without double-reserving!
         this.idempotencyIndex.set(opKey, { batchId: prior.batchId, requestDigest });
         return { ok: true, batch: structuredClone(prior) };
       }
@@ -368,8 +476,18 @@ export class MockStudioGateway {
       };
     }
 
-    // Re-verify every single item's inputDigest and total cost cap
+    // Re-verify priceVersion, per-item inputDigest, per-item resolvedRoute, and total cost cap!
     const freshQuote = freshQuoteRes.quote;
+    if (approval.priceVersion !== this.capabilities.priceVersion || freshQuote.priceVersion !== approval.priceVersion) {
+      return {
+        ok: false,
+        error: {
+          status: 409,
+          code: "APPROVAL_INPUT_CHANGED",
+          message: `价表版本已变更（原 ${approval.priceVersion} → 当前 ${this.capabilities.priceVersion}），请重新确认最新报价条款。`,
+        },
+      };
+    }
     if (freshQuote.items.length !== Object.keys(approval.itemDigests).length) {
       return {
         ok: false,
@@ -384,6 +502,16 @@ export class MockStudioGateway {
             status: 409,
             code: "APPROVAL_INPUT_CHANGED",
             message: `节点「${item.nodeTitle}」输入或上游素材已变更，请重新审批。`,
+          },
+        };
+      }
+      if (approval.itemRoutes[item.nodeId] && approval.itemRoutes[item.nodeId] !== item.resolvedRoute) {
+        return {
+          ok: false,
+          error: {
+            status: 409,
+            code: "APPROVAL_INPUT_CHANGED",
+            message: `节点「${item.nodeTitle}」执行路由已变化，请重新确认。`,
           },
         };
       }
@@ -415,18 +543,18 @@ export class MockStudioGateway {
       };
     }
 
-    const batchId = `bat_${(this.seq++).toString(36)}_${now.toString(36)}`;
+    const batchId = this.nextUid("bat");
     const jobs: AcceptedBatch["jobs"] = [];
 
     for (let idx = 0; idx < freshQuote.items.length; idx++) {
       const item = freshQuote.items[idx]!;
-      const jobId = `h3_${item.op}_${(this.seq++).toString(36)}_${idx}`;
-      const upstreamId = `up_${(this.seq++).toString(36)}_${idx}`; // Persisted immediately on acceptance!
+      const jobId = this.nextUid(`h3_${item.op}`);
+      const upstreamId = this.nextUid("up"); // Globally unique & persisted immediately on acceptance!
       const reservations: FeeReservation[] = item.feeBreakdown.map((fee, fIdx) => {
-        const reservationId = `res_${jobId}_${fIdx}_${fee.feeKind}`;
+        const reservationId = `${jobId}_r${fIdx}_${fee.feeKind}`;
         if (fee.weightedMs > 0) {
           this.ledger.push({
-            entryId: `led_${this.seq++}`,
+            entryId: this.nextUid("led"),
             tenantId: params.tenantId,
             jobId,
             reservationId,
@@ -459,12 +587,16 @@ export class MockStudioGateway {
       });
     }
 
+    const resolvedIntentId = intentId || approval.executionIntentId;
     const batch: AcceptedBatch = {
       batchId,
       approvalId: approval.approvalId,
+      executionIntentId: resolvedIntentId,
       tenantId: params.tenantId,
+      projectId: params.graph.projectId,
       idempotencyKey: params.idempotencyKey,
       requestDigest,
+      priceVersion: approval.priceVersion,
       jobs,
       createdAt: now,
     };
@@ -473,6 +605,7 @@ export class MockStudioGateway {
     approval.consumedBatchId = batchId;
     this.batches.set(batchId, batch);
     this.idempotencyIndex.set(opKey, { batchId, requestDigest });
+    this.intentIndex.set(`${params.tenantId}::${resolvedIntentId}`, { batchId, requestDigest });
 
     // Chaos drill: simulate network drop AFTER gateway has atomically accepted & reserved!
     if (params.chaosMode === "drop_receipt_after_accept") {
@@ -542,7 +675,7 @@ export class MockStudioGateway {
     }
     reservation.phase = targetPhase;
     this.ledger.push({
-      entryId: `led_${this.seq++}`,
+      entryId: this.nextUid("led"),
       tenantId,
       jobId,
       reservationId: reservation.reservationId,

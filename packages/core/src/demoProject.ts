@@ -5,11 +5,16 @@ import { GRAPH_SCHEMA_VERSION, type CanvasGraph } from "./schema";
  * Rich out-of-the-box M1a demo storyboard featuring our local clay-animation
  * sample stills (provenance: rendered offline during v1.6.2 gateway verification
  * and packaged locally under apps/web/public/samples/).
+ *
+ * Accepts an optional `idPrefix` so duplicated demo projects NEVER share node IDs
+ * across projects (fixes Codex P0 #4 cross-project collision!).
  */
-export function createDemoClayStoryboard(now = Date.now()): CanvasGraph {
+export function createDemoClayStoryboard(now = Date.now(), idPrefix = ""): CanvasGraph {
+  const nid = (base: string) => (idPrefix ? `${idPrefix}_${base}` : base);
+  const projId = idPrefix ? `deer_demo_${idPrefix}` : "deer_demo_christmas_clay";
   return {
     schemaVersion: GRAPH_SCHEMA_VERSION,
-    projectId: "deer_demo_christmas_clay",
+    projectId: projId,
     title: "圣诞黏土微缩短片 · 四镜连续样片",
     revision: 1,
     contentRevision: 1,
@@ -19,7 +24,7 @@ export function createDemoClayStoryboard(now = Date.now()): CanvasGraph {
     updatedAt: now,
     nodes: [
       {
-        id: "n_script",
+        id: nid("n_script"),
         alias: "script_main",
         kind: "script",
         title: "剧本与角色设定",
@@ -74,7 +79,7 @@ export function createDemoClayStoryboard(now = Date.now()): CanvasGraph {
         },
       },
       {
-        id: "n_cam",
+        id: nid("n_cam"),
         alias: "cam_clay",
         kind: "camera",
         title: "棚拍微缩摄影机",
@@ -93,7 +98,7 @@ export function createDemoClayStoryboard(now = Date.now()): CanvasGraph {
         },
       },
       {
-        id: "n_grid",
+        id: nid("n_grid"),
         alias: "grid_style",
         kind: "image",
         title: "2×2 风格锁定宫格",
@@ -141,7 +146,7 @@ export function createDemoClayStoryboard(now = Date.now()): CanvasGraph {
         },
       },
       {
-        id: "n_kf1",
+        id: nid("n_kf1"),
         alias: "kf_01",
         kind: "image",
         title: "关键帧 1 · 小屋全景",
@@ -158,7 +163,7 @@ export function createDemoClayStoryboard(now = Date.now()): CanvasGraph {
         },
       },
       {
-        id: "n_kf2",
+        id: nid("n_kf2"),
         alias: "kf_02",
         kind: "image",
         title: "关键帧 2 · 角色中近景",
@@ -175,7 +180,7 @@ export function createDemoClayStoryboard(now = Date.now()): CanvasGraph {
         },
       },
       {
-        id: "n_kf3",
+        id: nid("n_kf3"),
         alias: "kf_03",
         kind: "image",
         title: "关键帧 3 · 雪夜举金星",
@@ -192,7 +197,7 @@ export function createDemoClayStoryboard(now = Date.now()): CanvasGraph {
         },
       },
       {
-        id: "n_kf4",
+        id: nid("n_kf4"),
         alias: "kf_04",
         kind: "image",
         title: "关键帧 4 · 烛光定格",
@@ -209,7 +214,7 @@ export function createDemoClayStoryboard(now = Date.now()): CanvasGraph {
         },
       },
       {
-        id: "n_vid1",
+        id: nid("n_vid1"),
         alias: "vid_1to2",
         kind: "video",
         title: "视频段 1 · 镜 1→2",
@@ -220,7 +225,7 @@ export function createDemoClayStoryboard(now = Date.now()): CanvasGraph {
         updatedAt: now,
         config: {
           prompt: "镜头缓慢平滑推近圣诞老人与小驯鹿，小驯鹿轻点鹿角微笑，保持黏土材质不闪烁。",
-          requestedTier: "fast", // Deliberately set to fast so ApprovalModal demonstrates live fast -> omni escalation!
+          requestedTier: "fast",
           seconds: 5,
           ratio: "16:9",
           resolution: "1080p",
@@ -230,7 +235,7 @@ export function createDemoClayStoryboard(now = Date.now()): CanvasGraph {
         },
       },
       {
-        id: "n_vid2",
+        id: nid("n_vid2"),
         alias: "vid_2to3",
         kind: "video",
         title: "视频段 2 · 镜 2→3",
@@ -252,7 +257,7 @@ export function createDemoClayStoryboard(now = Date.now()): CanvasGraph {
         },
       },
       {
-        id: "n_vid3",
+        id: nid("n_vid3"),
         alias: "vid_3to4",
         kind: "video",
         title: "视频段 3 · 镜 3→4",
@@ -273,7 +278,7 @@ export function createDemoClayStoryboard(now = Date.now()): CanvasGraph {
         },
       },
       {
-        id: "n_master",
+        id: nid("n_master"),
         alias: "master_cut",
         kind: "master",
         title: "母带精修与合片（14s）",
@@ -290,27 +295,27 @@ export function createDemoClayStoryboard(now = Date.now()): CanvasGraph {
       },
     ],
     edges: [
-      { id: "e_script_grid", source: "n_script", sourceHandle: "text", target: "n_grid", targetHandle: "prompt" },
-      { id: "e_cam_grid", source: "n_cam", sourceHandle: "camera", target: "n_grid", targetHandle: "camera" },
-      { id: "e_grid_kf1", source: "n_grid", sourceHandle: "image", target: "n_kf1", targetHandle: "reference" },
-      { id: "e_grid_kf2", source: "n_grid", sourceHandle: "image", target: "n_kf2", targetHandle: "reference" },
-      { id: "e_grid_kf3", source: "n_grid", sourceHandle: "image", target: "n_kf3", targetHandle: "reference" },
-      { id: "e_grid_kf4", source: "n_grid", sourceHandle: "image", target: "n_kf4", targetHandle: "reference" },
-      { id: "e_kf1_v1", source: "n_kf1", sourceHandle: "image", target: "n_vid1", targetHandle: "firstFrame" },
-      { id: "e_kf2_v1", source: "n_kf2", sourceHandle: "image", target: "n_vid1", targetHandle: "lastFrame" },
-      { id: "e_kf2_v2", source: "n_kf2", sourceHandle: "image", target: "n_vid2", targetHandle: "firstFrame" },
-      { id: "e_kf3_v2", source: "n_kf3", sourceHandle: "image", target: "n_vid2", targetHandle: "lastFrame" },
-      { id: "e_kf3_v3", source: "n_kf3", sourceHandle: "image", target: "n_vid3", targetHandle: "firstFrame" },
-      { id: "e_kf4_v3", source: "n_kf4", sourceHandle: "image", target: "n_vid3", targetHandle: "lastFrame" },
-      { id: "e_v1_m", source: "n_vid1", sourceHandle: "video", target: "n_master", targetHandle: "clips", order: 0 },
-      { id: "e_v2_m", source: "n_vid2", sourceHandle: "video", target: "n_master", targetHandle: "clips", order: 1 },
-      { id: "e_v3_m", source: "n_vid3", sourceHandle: "video", target: "n_master", targetHandle: "clips", order: 2 },
+      { id: nid("e_script_grid"), source: nid("n_script"), sourceHandle: "text", target: nid("n_grid"), targetHandle: "prompt" },
+      { id: nid("e_cam_grid"), source: nid("n_cam"), sourceHandle: "camera", target: nid("n_grid"), targetHandle: "camera" },
+      { id: nid("e_grid_kf1"), source: nid("n_grid"), sourceHandle: "image", target: nid("n_kf1"), targetHandle: "reference" },
+      { id: nid("e_grid_kf2"), source: nid("n_grid"), sourceHandle: "image", target: nid("n_kf2"), targetHandle: "reference" },
+      { id: nid("e_grid_kf3"), source: nid("n_grid"), sourceHandle: "image", target: nid("n_kf3"), targetHandle: "reference" },
+      { id: nid("e_grid_kf4"), source: nid("n_grid"), sourceHandle: "image", target: nid("n_kf4"), targetHandle: "reference" },
+      { id: nid("e_kf1_v1"), source: nid("n_kf1"), sourceHandle: "image", target: nid("n_vid1"), targetHandle: "firstFrame" },
+      { id: nid("e_kf2_v1"), source: nid("n_kf2"), sourceHandle: "image", target: nid("n_vid1"), targetHandle: "lastFrame" },
+      { id: nid("e_kf2_v2"), source: nid("n_kf2"), sourceHandle: "image", target: nid("n_vid2"), targetHandle: "firstFrame" },
+      { id: nid("e_kf3_v2"), source: nid("n_kf3"), sourceHandle: "image", target: nid("n_vid2"), targetHandle: "lastFrame" },
+      { id: nid("e_kf3_v3"), source: nid("n_kf3"), sourceHandle: "image", target: nid("n_vid3"), targetHandle: "firstFrame" },
+      { id: nid("e_kf4_v3"), source: nid("n_kf4"), sourceHandle: "image", target: nid("n_vid3"), targetHandle: "lastFrame" },
+      { id: nid("e_v1_m"), source: nid("n_vid1"), sourceHandle: "video", target: nid("n_master"), targetHandle: "clips", order: 0 },
+      { id: nid("e_v2_m"), source: nid("n_vid2"), sourceHandle: "video", target: nid("n_master"), targetHandle: "clips", order: 1 },
+      { id: nid("e_v3_m"), source: nid("n_vid3"), sourceHandle: "video", target: nid("n_master"), targetHandle: "clips", order: 2 },
     ],
     timeline: {
       clips: [
         {
-          clipId: "clip_01",
-          sourceNodeId: "n_vid1",
+          clipId: nid("clip_01"),
+          sourceNodeId: nid("n_vid1"),
           artifactVariant: "orig",
           label: "镜 1→2 · 小屋推近",
           trimStartSec: 0,
@@ -319,8 +324,8 @@ export function createDemoClayStoryboard(now = Date.now()): CanvasGraph {
           transitionAfter: { type: "xfade", durationSec: 0.5 },
         },
         {
-          clipId: "clip_02",
-          sourceNodeId: "n_vid2",
+          clipId: nid("clip_02"),
+          sourceNodeId: nid("n_vid2"),
           artifactVariant: "enhanced",
           label: "镜 2→3 · 雪夜举星 (7B-Sharp)",
           trimStartSec: 0,
@@ -329,8 +334,8 @@ export function createDemoClayStoryboard(now = Date.now()): CanvasGraph {
           transitionAfter: { type: "xfade", durationSec: 0.5 },
         },
         {
-          clipId: "clip_03",
-          sourceNodeId: "n_vid3",
+          clipId: nid("clip_03"),
+          sourceNodeId: nid("n_vid3"),
           artifactVariant: "orig",
           label: "镜 3→4 · 烛光定格",
           trimStartSec: 0,
@@ -341,5 +346,57 @@ export function createDemoClayStoryboard(now = Date.now()): CanvasGraph {
       ],
       audioTrack: null,
     },
+  };
+}
+
+/**
+ * Truly blank starter project (distinct from cloning the demo storyboard) with unique IDs.
+ */
+export function createBlankStoryboard(title = "未命名空白分镜", now = Date.now()): CanvasGraph {
+  const uid = `${now.toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
+  return {
+    schemaVersion: GRAPH_SCHEMA_VERSION,
+    projectId: `deer_blank_${uid}`,
+    title,
+    revision: 1,
+    contentRevision: 1,
+    layoutRevision: 1,
+    viewport: { x: 40, y: 40, zoom: 0.85 },
+    createdAt: now,
+    updatedAt: now,
+    nodes: [
+      {
+        id: `${uid}_script`,
+        alias: "script_1",
+        kind: "script",
+        title: "故事大纲与分镜表",
+        stage: "outline",
+        position: { x: 60, y: 100 },
+        updatedAt: now,
+        config: { summary: "在此编写您的分镜大纲，或在右侧导演对话框输入想法。", characters: [], shots: [] },
+      },
+      {
+        id: `${uid}_cam`,
+        alias: "cam_1",
+        kind: "camera",
+        title: "默认电影机位",
+        stage: "style",
+        position: { x: 60, y: 360 },
+        updatedAt: now,
+        config: { ...DEFAULT_CAMERA_CONFIG },
+      },
+      {
+        id: `${uid}_master`,
+        alias: "master_1",
+        kind: "master",
+        title: "成片合片与母带",
+        stage: "master",
+        position: { x: 520, y: 220 },
+        updatedAt: now,
+        config: { targetFps: 24, enhanceMode: "none", defaultTransitionSec: 0.5 },
+      },
+    ],
+    edges: [],
+    timeline: { clips: [], audioTrack: null },
   };
 }

@@ -281,4 +281,81 @@ describe("Mandatory approval, idempotent receipt recovery, exclusive ledger and 
     // Sanity check remaining tenant_beta balance (30 支 - 0.10 支 ref image = 29.90 支)
     expect(gw.getTenantUsage("tenant_beta").availableWeightedMs).toBe(30 * UNIT_WEIGHTED_MS - 3_000);
   });
+
+  test("Rejects changed priceVersion even at identical amount, deduplicates cross-tab same executionIntentId, and survives snapshot reload", () => {
+    const gw1 = new MockStudioGateway();
+    const graph = createDemoClayStoryboard(10_000);
+
+    // 1. PriceVersion change with same amount MUST reject new submission (Codex Round-2 P0 #2!)
+    const qOld = gw1.createQuote({ graph, nodeIds: ["n_vid1"], tenantId: "tenant_alpha", now: 10_000 });
+    expect(qOld.ok).toBe(true);
+    if (!qOld.ok) return;
+    const aprOld = gw1.approveQuote({ quoteId: qOld.quote.quoteId, tenantId: "tenant_alpha", now: 10_100 });
+    if (!aprOld.ok) return;
+    gw1.capabilities.priceVersion = "2026-12-27.v1.8-revised";
+    const rejectedPv = gw1.submitBatch({
+      graph,
+      tenantId: "tenant_alpha",
+      approvalId: aprOld.approval.approvalId,
+      quoteToken: qOld.quote.quoteToken,
+      idempotencyKey: "pv_change_key",
+      nodeIds: ["n_vid1"],
+      now: 10_200,
+    });
+    expect(rejectedPv.ok).toBe(false);
+    if (!rejectedPv.ok) expect(rejectedPv.error.code).toBe("APPROVAL_INPUT_CHANGED");
+
+    // 2. Two tabs with SEPARATE quotes/approvals sharing the SAME executionIntentId produce ONLY ONE batch!
+    const qTab1 = gw1.createQuote({ graph, nodeIds: ["n_vid1"], tenantId: "tenant_alpha", now: 11_000 });
+    const qTab2 = gw1.createQuote({ graph, nodeIds: ["n_vid1"], tenantId: "tenant_alpha", now: 11_005 });
+    if (!qTab1.ok || !qTab2.ok) return;
+    const sharedIntent = "intent_shared_between_tabs";
+    const aTab1 = gw1.approveQuote({ quoteId: qTab1.quote.quoteId, tenantId: "tenant_alpha", executionIntentId: sharedIntent, now: 11_010 });
+    const aTab2 = gw1.approveQuote({ quoteId: qTab2.quote.quoteId, tenantId: "tenant_alpha", executionIntentId: sharedIntent, now: 11_015 });
+    if (!aTab1.ok || !aTab2.ok) return;
+
+    const r1 = gw1.submitBatch({
+      graph,
+      tenantId: "tenant_alpha",
+      approvalId: aTab1.approval.approvalId,
+      quoteToken: qTab1.quote.quoteToken,
+      idempotencyKey: "idem_tab_a",
+      executionIntentId: sharedIntent,
+      nodeIds: ["n_vid1"],
+      now: 11_020,
+      chaosMode: "drop_receipt_after_accept",
+    });
+    expect(r1.ok).toBe(false); // Receipt dropped AFTER accept!
+
+    // Simulate full browser reload into a brand-new gateway instance from persisted snapshot!
+    const snap = gw1.exportSnapshot();
+    const gwReloaded = new MockStudioGateway();
+    gwReloaded.capabilities.priceVersion = gw1.capabilities.priceVersion;
+    gwReloaded.importSnapshot(snap);
+
+    // Tab 2 submits with its OWN approvalId & idempotencyKey but SAME executionIntentId -> returns Tab 1's batch with ZERO extra reserve!
+    const r2 = gwReloaded.submitBatch({
+      graph,
+      tenantId: "tenant_alpha",
+      approvalId: aTab2.approval.approvalId,
+      quoteToken: qTab2.quote.quoteToken,
+      idempotencyKey: "idem_tab_b",
+      executionIntentId: sharedIntent,
+      nodeIds: ["n_vid1"],
+      now: 11_030,
+    });
+    expect(r2.ok).toBe(true);
+    expect(gwReloaded.getTenantUsage("tenant_alpha").reservedWeightedMs).toBe(30_000); // Reserved ONCE across reload + 2 tabs!
+
+    // Resolve by Tab 1's lost-receipt key STILL finds the exact same batch even after reload!
+    const resolved = gwReloaded.resolveByIdempotency({
+      tenantId: "tenant_alpha",
+      op: "batch",
+      idempotencyKey: "idem_tab_a",
+    });
+    expect(resolved.found).toBe(true);
+    if (resolved.found && r2.ok) {
+      expect(resolved.batch.batchId).toBe(r2.batch.batchId);
+    }
+  });
 });

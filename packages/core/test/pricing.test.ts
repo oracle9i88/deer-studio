@@ -262,4 +262,36 @@ describe("Integer weightedMs pricing and routing (Codex Round-1 & Round-2 invari
     const d2 = computeNodeInputDigest(demo, v1);
     expect(d1).toBe(d2);
   });
+
+  test("Master quote derives actual source aspect ratios, blocks vertical 9:16 4K, blocks empty timeline, and bills rendered 14s output (21,000 wms)", () => {
+    // 1. Default 16:9 3x5s with two 0.5s xfades = 14.0s rendered output (336 frames) -> 4K enhance = 21,000 wms = 0.70 支
+    const demo16 = createDemoClayStoryboard(1000);
+    (demo16.nodes.find((n) => n.id === "n_master")!.config as { enhanceMode: string }).enhanceMode = "4k";
+    const q16 = evaluateBatchQuote({ graph: demo16, nodeIds: ["n_master"], tenantId: "tenant_alpha" });
+    expect(q16.ok).toBe(true);
+    if (q16.ok) {
+      expect(q16.quote.totalWeightedMs).toBe(21_000);
+      expect(q16.quote.displayUnits).toBe("0.70");
+      expect(q16.quote.items[0]!.durationNote?.inputTotalSec).toBe(15);
+      expect(q16.quote.items[0]!.durationNote?.outputRenderedSec).toBe(14);
+      expect(q16.quote.items[0]!.durationNote?.outputFrames).toBe(336);
+    }
+
+    // 2. All 3 source videos changed to 9:16 -> Master 4K enhance MUST be rejected (fixes P0 #6!)
+    const demoVert = createDemoClayStoryboard(1000);
+    for (const n of demoVert.nodes) {
+      if (n.kind === "video") (n.config as { ratio: string; inlineEnhance: string }).ratio = "9:16";
+    }
+    (demoVert.nodes.find((n) => n.id === "n_master")!.config as { enhanceMode: string }).enhanceMode = "4k";
+    const qVert = evaluateBatchQuote({ graph: demoVert, nodeIds: ["n_master"], tenantId: "tenant_alpha" });
+    expect(qVert.ok).toBe(false);
+    if (!qVert.ok) expect(qVert.error.code).toBe("UNVERIFIED_ENHANCE_RATIO");
+
+    // 3. Empty timeline MUST be rejected cleanly
+    const demoEmpty = createDemoClayStoryboard(1000);
+    demoEmpty.timeline.clips = [];
+    const qEmpty = evaluateBatchQuote({ graph: demoEmpty, nodeIds: ["n_master"], tenantId: "tenant_alpha" });
+    expect(qEmpty.ok).toBe(false);
+    if (!qEmpty.ok) expect(qEmpty.error.code).toBe("EMPTY_TIMELINE");
+  });
 });

@@ -62,6 +62,66 @@ function isSafeRelativeAssetPath(relPath: string): boolean {
   return /^assets\/[a-zA-Z0-9._-]+$/.test(relPath);
 }
 
+const canvasNodeSchema = z.object({
+  id: z.string().min(1).max(120),
+  alias: z.string().min(1).max(80),
+  kind: z.enum(["asset", "script", "camera", "image", "video", "master"]),
+  title: z.string().min(1).max(160),
+  stage: z.enum(["outline", "style", "grid", "keyframe", "video", "master"]).optional(),
+  groupId: z.string().max(80).optional(),
+  position: z.object({ x: z.number().finite(), y: z.number().finite() }),
+  config: z.record(z.string(), z.unknown()),
+  activeRunId: z.string().max(120).optional(),
+  previewUrl: z.string().max(512).optional(),
+  enhancedPreviewUrl: z.string().max(512).optional(),
+  updatedAt: z.number(),
+});
+
+const canvasEdgeSchema = z.object({
+  id: z.string().min(1).max(160),
+  source: z.string().min(1).max(120),
+  sourceHandle: z.enum(["text", "image", "audio", "video", "camera"]),
+  target: z.string().min(1).max(120),
+  targetHandle: z.enum([
+    "prompt",
+    "camera",
+    "reference",
+    "firstFrame",
+    "lastFrame",
+    "sourceAudio",
+    "clips",
+    "music",
+  ]),
+  order: z.number().int().nonnegative().optional(),
+});
+
+const timelineClipSchema = z
+  .object({
+    clipId: z.string().min(1).max(120),
+    sourceNodeId: z.string().min(1).max(120),
+    artifactId: z.string().max(160).optional(),
+    artifactVariant: z.enum(["orig", "enhanced"]),
+    label: z.string().min(1).max(160),
+    trimStartSec: z.number().nonnegative(),
+    trimEndSec: z.number().positive(),
+    order: z.number().int().nonnegative(),
+    transitionAfter: z.object({
+      type: z.enum(["cut", "xfade"]),
+      durationSec: z.number().min(0).max(2),
+    }),
+  })
+  .refine((c) => c.trimEndSec > c.trimStartSec, "片段裁切终点必须大于起点");
+
+const timelineAudioSchema = z.object({
+  trackId: z.string().min(1).max(120),
+  sourceNodeId: z.string().max(120).optional(),
+  assetId: z.string().max(160).optional(),
+  label: z.string().min(1).max(160),
+  startSec: z.number().nonnegative(),
+  endSec: z.number().positive().optional(),
+  volume: z.number().min(0).max(1),
+});
+
 const portableManifestSchema = z.object({
   format: z.literal("deer-studio-project"),
   schemaVersion: z.literal(GRAPH_SCHEMA_VERSION),
@@ -74,12 +134,12 @@ const portableManifestSchema = z.object({
     revision: z.number().int().nonnegative(),
     contentRevision: z.number().int().nonnegative(),
     layoutRevision: z.number().int().nonnegative(),
-    viewport: z.object({ x: z.number(), y: z.number(), zoom: z.number() }),
-    nodes: z.array(z.any()),
-    edges: z.array(z.any()),
+    viewport: z.object({ x: z.number().finite(), y: z.number().finite(), zoom: z.number().positive() }),
+    nodes: z.array(canvasNodeSchema),
+    edges: z.array(canvasEdgeSchema),
     timeline: z.object({
-      clips: z.array(z.any()),
-      audioTrack: z.any().nullable(),
+      clips: z.array(timelineClipSchema),
+      audioTrack: timelineAudioSchema.nullable(),
     }),
     createdAt: z.number(),
     updatedAt: z.number(),
@@ -199,8 +259,23 @@ export function importManifestJson(
       return { ok: false, error: `检测到非法素材路径：${a.relPath}` };
     }
   }
+  const nodeIds = new Set(checked.data.graph.nodes.map((n) => n.id));
+  for (const edge of checked.data.graph.edges) {
+    if (!nodeIds.has(edge.source) || !nodeIds.has(edge.target)) {
+      return { ok: false, error: `连线 ${edge.id} 引用了不存在的源或目标节点。` };
+    }
+  }
+  for (const clip of checked.data.graph.timeline.clips) {
+    if (!nodeIds.has(clip.sourceNodeId)) {
+      return { ok: false, error: `时间线片段「${clip.label}」引用了不存在的源节点 ${clip.sourceNodeId}。` };
+    }
+  }
+  const audio = checked.data.graph.timeline.audioTrack;
+  if (audio?.sourceNodeId && !nodeIds.has(audio.sourceNodeId)) {
+    return { ok: false, error: `时间线音轨引用了不存在的源节点 ${audio.sourceNodeId}。` };
+  }
 
-  const nextGraph = scrubExportObject(structuredClone(checked.data.graph)) as CanvasGraph;
+  const nextGraph = scrubExportObject(structuredClone(checked.data.graph)) as unknown as CanvasGraph;
   nextGraph.projectId = `deer_imp_${now.toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
   nextGraph.title = `${nextGraph.title}（导入）`;
   nextGraph.updatedAt = now;

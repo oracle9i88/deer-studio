@@ -13,6 +13,7 @@ import {
   inspectApiKeySafely,
   sha256Hex,
   validateAndApplyPlanOps,
+  validatePlanWithSingleRepair,
   type MediaArtifactMeta,
 } from "../src";
 
@@ -148,6 +149,42 @@ describe("Director flat schema, camera compiler, key check, and portable export/
     evilZip.file("../escape.txt", "boom");
     const badPath = await importFullProjectZip(await evilZip.generateAsync({ type: "uint8array" }));
     expect(badPath.ok).toBe(false);
+
+    // 5. Strict Zod manifest rejects clip referencing nonexistent sourceNodeId (fixes P0 #5!)
+    const badGraph = structuredClone(graph);
+    badGraph.timeline.clips[0]!.sourceNodeId = "n_nonexistent_clip_source";
+    const badManifest = exportManifestJson(badGraph, []);
+    const badImp = importManifestJson(badManifest);
+    expect(badImp.ok).toBe(false);
+  });
+
+  test("Director single-repair executes at most once: recovers valid repair and blocks still-invalid repair", () => {
+    const graph = createDemoClayStoryboard(1000);
+    // Case A: First payload has wrong port -> repairOnce fixes port -> succeeds in 2 attempts
+    const badInitial = {
+      baseRevision: graph.contentRevision,
+      ops: [{ op: "connect", from: "cam_clay", to: "vid_1to2", port: "firstFrame" }],
+    };
+    const repairedOk = validatePlanWithSingleRepair(graph, badInitial, (issues) => {
+      expect(issues[0]?.allowedValues).toContain("camera");
+      return {
+        baseRevision: graph.contentRevision,
+        ops: [{ op: "connect", from: "cam_clay", to: "vid_1to2", port: "camera" }],
+      };
+    });
+    expect(repairedOk.ok).toBe(true);
+    expect(repairedOk.repaired).toBe(true);
+    expect(repairedOk.attempts).toBe(2);
+
+    // Case B: Repair still invalid -> rejects cleanly without applying (attempts === 2)
+    const repairedStillBad = validatePlanWithSingleRepair(graph, badInitial, () => ({
+      baseRevision: graph.contentRevision,
+      ops: [{ op: "connect", from: "nonexistent_alias", to: "vid_1to2", port: "camera" }],
+    }));
+    expect(repairedStillBad.ok).toBe(false);
+    expect(repairedStillBad.repaired).toBe(false);
+    expect(repairedStillBad.attempts).toBe(2);
+    expect(repairedStillBad.result.nextGraph).toBeUndefined();
   });
 
   test("Camera compiler and safe masked key check work without mutating credentials", () => {
