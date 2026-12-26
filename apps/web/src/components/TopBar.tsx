@@ -1,12 +1,14 @@
-import React from "react";
+import React, { useState } from "react";
 import { BRAND } from "@deer-studio/core";
 import {
   AlertTriangle,
   Archive,
+  ChevronDown,
+  CopyPlus,
   Film,
+  FolderPlus,
   GitBranch,
   MessageSquare,
-  Plus,
   RefreshCw,
   SlidersHorizontal,
 } from "lucide-react";
@@ -23,139 +25,213 @@ export const TopBar: React.FC = () => {
     runs,
     setOpenModal,
     switchProject,
-    createNewProject,
-    reconcileUnknownRuns,
+    createBlankProject,
+    cloneDemoProject,
+    reconcilePendingRuns,
     h3Verified,
   } = useStudioStore();
 
+  const [projectMenuOpen, setProjectMenuOpen] = useState(false);
   const unknownCount = runs.filter((r) => r.status === "unknown").length;
 
   return (
-    <header className="h-[54px] shrink-0 border-b border-[#242f2a] bg-[#101513] px-3 md:px-5 flex items-center justify-between gap-3">
-      {/* Left: Brand Wordmark + Project Switcher */}
-      <div className="flex items-center gap-3 min-w-0">
-        <div className="flex items-center gap-2.5 shrink-0">
-          <DeerLogo size={26} />
-          <div className="flex items-baseline gap-2">
-            <span className="text-[16px] font-semibold tracking-[-0.02em] text-[#f1f4f2]">
-              {BRAND.displayName}
-            </span>
-            <span className="hidden xl:inline text-[13px] text-[#98a8a0]">
-              {BRAND.subtitle}
-            </span>
+    <div className="shrink-0">
+      <header className="h-[52px] border-b border-[#242f2a] bg-[#101513] px-2.5 sm:px-4 flex items-center justify-between gap-2">
+        {/* Left: Compact Brand (logo-only on <420px to guarantee zero overlap at 360px) + Project Menu */}
+        <div className="flex items-center gap-2 min-w-0">
+          <div className="flex items-center gap-2 shrink-0">
+            <DeerLogo size={26} />
+            <div className="hidden min-[420px]:flex items-baseline gap-2">
+              <span className="text-[16px] font-semibold tracking-[-0.02em] text-[#f1f4f2] whitespace-nowrap">
+                {BRAND.displayName}
+              </span>
+              <span className="hidden xl:inline text-[13px] text-[#98a8a0] whitespace-nowrap">
+                {BRAND.subtitle}
+              </span>
+            </div>
+          </div>
+
+          <div className="h-4 w-px bg-[#242f2a] shrink-0" aria-hidden="true" />
+
+          {/* Unified Project Menu (available on BOTH Mobile 360px and Desktop!) */}
+          <div className="relative min-w-0">
+            <button
+              type="button"
+              onClick={() => setProjectMenuOpen((v) => !v)}
+              aria-expanded={projectMenuOpen}
+              aria-label="项目管理与切换"
+              className="flex items-center gap-1.5 max-w-[155px] sm:max-w-[240px] rounded-md bg-[#161d1a] border border-[#242f2a] hover:border-[#34433c] px-2.5 py-1.5 text-[13px] text-[#f1f4f2] transition-[border-color] duration-150 cursor-pointer"
+            >
+              <span className="truncate">{graph.title}</span>
+              <ChevronDown className="w-3.5 h-3.5 text-[#98a8a0] shrink-0" />
+            </button>
+
+            {projectMenuOpen && (
+              <>
+                <div
+                  className="fixed inset-0 z-30"
+                  onClick={() => setProjectMenuOpen(false)}
+                />
+                <div className="absolute left-0 mt-1.5 z-40 w-[270px] rounded-lg bg-[#141a17] border border-[#34433c] shadow-2xl overflow-hidden">
+                  <div className="p-2 border-b border-[#242f2a] space-y-1">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setProjectMenuOpen(false);
+                        void createBlankProject();
+                      }}
+                      className="w-full flex items-center gap-2 px-2.5 py-2 rounded-md text-[13px] text-[#f1f4f2] hover:bg-[#1e2723] cursor-pointer text-left"
+                    >
+                      <FolderPlus className="w-4 h-4 text-[#df9e42]" />
+                      <span>新建空白工程</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setProjectMenuOpen(false);
+                        void cloneDemoProject();
+                      }}
+                      className="w-full flex items-center gap-2 px-2.5 py-2 rounded-md text-[13px] text-[#c5d0ca] hover:bg-[#1e2723] cursor-pointer text-left"
+                    >
+                      <CopyPlus className="w-4 h-4 text-[#98a8a0]" />
+                      <span>复制圣诞样片示例</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setProjectMenuOpen(false);
+                        setOpenModal("export");
+                      }}
+                      className="w-full flex items-center gap-2 px-2.5 py-2 rounded-md text-[13px] text-[#c5d0ca] hover:bg-[#1e2723] cursor-pointer text-left"
+                    >
+                      <Archive className="w-4 h-4 text-[#98a8a0]" />
+                      <span>工程包导出 / 离线导入</span>
+                    </button>
+                  </div>
+                  <div className="max-h-[220px] overflow-y-auto p-2 space-y-1">
+                    <div className="px-2 py-1 text-[12px] text-[#98a8a0]">
+                      切换当前租户工程（{projects.length}）
+                    </div>
+                    {projects.map((p) => (
+                      <button
+                        key={p.projectId}
+                        type="button"
+                        onClick={() => {
+                          setProjectMenuOpen(false);
+                          void switchProject(p.projectId);
+                        }}
+                        className={`w-full px-2.5 py-1.5 rounded-md text-[13px] text-left truncate cursor-pointer ${
+                          p.projectId === graph.projectId
+                            ? "bg-[#1e2823] text-[#df9e42] font-medium"
+                            : "text-[#c5d0ca] hover:bg-[#1a221f]"
+                        }`}
+                      >
+                        {p.title}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              </>
+            )}
           </div>
         </div>
 
-        <div className="hidden sm:block h-4 w-px bg-[#242f2a]" aria-hidden="true" />
-
-        <div className="hidden sm:flex items-center gap-1.5 min-w-0">
-          <select
-            aria-label="切换工程"
-            value={graph.projectId}
-            onChange={(e) => void switchProject(e.target.value)}
-            className="max-w-[230px] truncate rounded-md bg-[#161d1a] border border-[#242f2a] px-2.5 py-1.5 text-[13px] text-[#f1f4f2] focus:outline-none focus:border-[#df9e42] transition-[border-color] duration-150"
-          >
-            {projects.map((p) => (
-              <option key={p.projectId} value={p.projectId}>
-                {p.title}
-              </option>
-            ))}
-          </select>
+        {/* Center: Connected Segmented View Toggle (Desktop) */}
+        <div
+          role="tablist"
+          aria-label="工作区视图"
+          className="hidden md:inline-flex shrink-0 items-center rounded-lg bg-[#0b0e0d] p-0.5 border border-[#242f2a]"
+        >
           <button
+            role="tab"
             type="button"
-            onClick={() => void createNewProject()}
-            title="新建空白样片工程"
-            className="p-1.5 rounded-md text-[#98a8a0] hover:text-[#f1f4f2] hover:bg-[#1e2622] transition-colors duration-150 cursor-pointer"
+            aria-selected={viewMode === "storyboard"}
+            onClick={() => setViewMode("storyboard")}
+            className={`flex items-center gap-1.5 whitespace-nowrap px-3 py-1 rounded-md text-[13px] font-medium transition-colors duration-150 cursor-pointer ${
+              viewMode === "storyboard"
+                ? "bg-[#1d2521] text-[#f1f4f2]"
+                : "text-[#98a8a0] hover:text-[#f1f4f2]"
+            }`}
           >
-            <Plus className="w-4 h-4" />
+            <Film className="w-3.5 h-3.5 shrink-0" />
+            <span>分镜流</span>
+          </button>
+          <button
+            role="tab"
+            type="button"
+            aria-selected={viewMode === "canvas"}
+            onClick={() => setViewMode("canvas")}
+            className={`flex items-center gap-1.5 whitespace-nowrap px-3 py-1 rounded-md text-[13px] font-medium transition-colors duration-150 cursor-pointer ${
+              viewMode === "canvas"
+                ? "bg-[#1d2521] text-[#f1f4f2]"
+                : "text-[#98a8a0] hover:text-[#f1f4f2]"
+            }`}
+          >
+            <GitBranch className="w-3.5 h-3.5 shrink-0" />
+            <span>无限画布</span>
           </button>
         </div>
-      </div>
 
-      {/* Center: Connected Segmented View Toggle (Desktop) */}
-      <div
-        role="tablist"
-        aria-label="工作区视图"
-        className="hidden md:inline-flex shrink-0 items-center rounded-lg bg-[#0b0e0d] p-0.5 border border-[#242f2a]"
-      >
-        <button
-          role="tab"
-          type="button"
-          aria-selected={viewMode === "storyboard"}
-          onClick={() => setViewMode("storyboard")}
-          className={`flex items-center gap-1.5 whitespace-nowrap px-3 py-1 rounded-md text-[13px] font-medium transition-colors duration-150 cursor-pointer ${
-            viewMode === "storyboard"
-              ? "bg-[#1d2521] text-[#f1f4f2]"
-              : "text-[#98a8a0] hover:text-[#f1f4f2]"
-          }`}
-        >
-          <Film className="w-3.5 h-3.5 shrink-0" />
-          <span>分镜流</span>
-        </button>
-        <button
-          role="tab"
-          type="button"
-          aria-selected={viewMode === "canvas"}
-          onClick={() => setViewMode("canvas")}
-          className={`flex items-center gap-1.5 whitespace-nowrap px-3 py-1 rounded-md text-[13px] font-medium transition-colors duration-150 cursor-pointer ${
-            viewMode === "canvas"
-              ? "bg-[#1d2521] text-[#f1f4f2]"
-              : "text-[#98a8a0] hover:text-[#f1f4f2]"
-          }`}
-        >
-          <GitBranch className="w-3.5 h-3.5 shrink-0" />
-          <span>无限画布</span>
-        </button>
-      </div>
-
-      {/* Right: Unknown Recovery Alert + Quota Readout + Controls */}
-      <div className="flex items-center gap-2 shrink-0">
-        {unknownCount > 0 && (
+        {/* Right: Quota & Actions */}
+        <div className="flex items-center gap-1.5 shrink-0">
           <button
             type="button"
-            onClick={() => void reconcileUnknownRuns()}
-            className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-md bg-[#df9e42]/18 border border-[#df9e42]/60 text-[#f6c478] text-[13px] font-medium hover:bg-[#df9e42]/28 transition-colors duration-150 cursor-pointer"
+            onClick={() => setOpenModal("engine")}
+            className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-md bg-[#161d1a] border border-[#242f2a] hover:border-[#34433c] text-[13px] whitespace-nowrap transition-[border-color] duration-150 cursor-pointer"
+            title="引擎配置与租户切换（密钥仅存内存）"
           >
-            <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
-            <span className="tabular-nums">待核对 {unknownCount}</span>
-            <RefreshCw className="w-3.5 h-3.5 shrink-0" />
+            <span className="tabular-nums font-medium text-[#df9e42]">
+              {usage.availableUnitsDisplay} 支
+            </span>
+            <span className="hidden lg:inline text-[#98a8a0]">
+              {h3Verified ? "H3 已载入" : "模拟模式"}
+            </span>
+            <SlidersHorizontal className="w-3.5 h-3.5 text-[#98a8a0]" />
           </button>
-        )}
 
-        <button
-          type="button"
-          onClick={() => setOpenModal("engine")}
-          className="flex items-center gap-2 px-2.5 py-1.5 rounded-md bg-[#161d1a] border border-[#242f2a] hover:border-[#34433c] text-[13px] transition-[border-color] duration-150 cursor-pointer"
-          title="引擎配置与租户切换（密钥仅存内存）"
-        >
-          <span className="tabular-nums font-medium text-[#df9e42]">
-            {usage.availableUnitsDisplay} 支
-          </span>
-          <span className="hidden lg:inline text-[#98a8a0]">
-            {h3Verified ? "H3 已验证" : "本地模拟"}
-          </span>
-          <SlidersHorizontal className="w-3.5 h-3.5 text-[#98a8a0]" />
-        </button>
+          <button
+            type="button"
+            onClick={() => setOpenModal("export")}
+            className="hidden sm:flex items-center gap-1.5 px-2.5 py-1.5 rounded-md text-[13px] text-[#98a8a0] hover:text-[#f1f4f2] hover:bg-[#19201d] transition-colors duration-150 cursor-pointer whitespace-nowrap"
+          >
+            <Archive className="w-4 h-4" />
+            <span className="hidden lg:inline">工程包</span>
+          </button>
 
-        <button
-          type="button"
-          onClick={() => setOpenModal("export")}
-          className="hidden sm:flex items-center gap-1.5 px-2.5 py-1.5 rounded-md text-[13px] text-[#98a8a0] hover:text-[#f1f4f2] hover:bg-[#19201d] transition-colors duration-150 cursor-pointer"
-        >
-          <Archive className="w-4 h-4" />
-          <span className="hidden lg:inline">工程包</span>
-        </button>
+          <button
+            type="button"
+            onClick={() => setOpenModal("feedback")}
+            className="flex items-center gap-1.5 px-2 py-1.5 rounded-md text-[13px] text-[#98a8a0] hover:text-[#f1f4f2] hover:bg-[#19201d] transition-colors duration-150 cursor-pointer"
+            aria-label="意见反馈"
+          >
+            <MessageSquare className="w-4 h-4" />
+            <span className="hidden lg:inline">反馈</span>
+          </button>
+        </div>
+      </header>
 
-        <button
-          type="button"
-          onClick={() => setOpenModal("feedback")}
-          className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-md text-[13px] text-[#98a8a0] hover:text-[#f1f4f2] hover:bg-[#19201d] transition-colors duration-150 cursor-pointer"
-          aria-label="意见反馈"
+      {/* Dedicated Full-Width Recovery Strip (Zero 360px TopBar collision!) */}
+      {unknownCount > 0 && (
+        <div
+          role="status"
+          className="bg-[#261d10] border-b border-[#df9e42]/50 px-3 sm:px-5 py-2 flex flex-wrap items-center justify-between gap-2 text-[13px]"
         >
-          <MessageSquare className="w-4 h-4" />
-          <span className="hidden lg:inline">反馈</span>
-        </button>
-      </div>
-    </header>
+          <div className="flex items-center gap-2 text-[#f6c478] min-w-0">
+            <AlertTriangle className="w-4 h-4 shrink-0 text-[#df9e42]" />
+            <span className="tabular-nums">
+              存在 {unknownCount} 条待核对任务（网关可能已受理，严禁换键重发）
+            </span>
+          </div>
+          <button
+            type="button"
+            onClick={() => void reconcilePendingRuns(true)}
+            className="flex items-center gap-1.5 px-3 py-1 rounded-md bg-[#df9e42] text-[#0b0e0d] font-semibold hover:bg-[#eab05c] transition-colors duration-150 cursor-pointer shrink-0"
+          >
+            <RefreshCw className="w-3.5 h-3.5" />
+            <span>待核对 {unknownCount} · 立即核对原单</span>
+          </button>
+        </div>
+      )}
+    </div>
   );
 };

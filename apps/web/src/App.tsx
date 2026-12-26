@@ -8,10 +8,10 @@ import { EngineConfigModal } from "./components/EngineConfigModal";
 import { ExportImportModal } from "./components/ExportImportModal";
 import { FeedbackModal } from "./components/FeedbackModal";
 import { MobileBottomNav } from "./components/MobileBottomNav";
+import { MobileMasterView } from "./components/MobileMasterView";
 import { StoryboardView } from "./components/StoryboardView";
 import { TopBar } from "./components/TopBar";
 
-// Codex perf rule: lazy-load React Flow canvas so mobile storyboard opens immediately without paying canvas bundle cost
 const LazyCanvasView = lazy(() => import("./components/CanvasView"));
 
 const CanvasFallback = () => (
@@ -21,12 +21,28 @@ const CanvasFallback = () => (
 );
 
 export const App: React.FC = () => {
-  const { hydrate, viewMode, mobileTab, selectedNodeId, graph, toast, clearToast } = useStudioStore();
+  const {
+    hydrate,
+    viewMode,
+    mobileTab,
+    selectedNodeId,
+    graph,
+    toast,
+    clearToast,
+    openModal,
+    tenantId,
+    sessionEpoch,
+  } = useStudioStore();
   const [mobileInspectorOpen, setMobileInspectorOpen] = useState(false);
 
   useEffect(() => {
     void hydrate();
   }, [hydrate]);
+
+  // Close mobile inspector drawer whenever tenant switches
+  useEffect(() => {
+    setMobileInspectorOpen(false);
+  }, [tenantId, sessionEpoch]);
 
   const selectedNode = graph.nodes.find((n) => n.id === selectedNodeId);
 
@@ -71,22 +87,28 @@ export const App: React.FC = () => {
         )}
         {mobileTab === "master" && (
           <div className="w-full h-full">
-            <DirectorSidebar forcedTab="ledger" />
+            <MobileMasterView />
           </div>
         )}
       </main>
 
-      {/* Mobile Quick Node-Inspector Trigger & Slide-Up Drawer (< md) */}
+      {/* Mobile Bottom Clearance Area: shared cleanly by Toast & Inspector Trigger (zero card overlap!) */}
       {(mobileTab === "storyboard" || mobileTab === "canvas") && selectedNode && !mobileInspectorOpen && (
-        <button
-          type="button"
-          onClick={() => setMobileInspectorOpen(true)}
-          className="md:hidden fixed right-3 bottom-[68px] z-30 flex items-center gap-1.5 px-3 py-2 rounded-lg bg-[#161d1a] border border-[#df9e42]/70 text-[#f1f4f2] text-[13px] font-medium shadow-xl cursor-pointer"
-        >
-          <SlidersHorizontal className="w-3.5 h-3.5 text-[#df9e42]" />
-          <span className="max-w-[140px] truncate">编辑：{selectedNode.title}</span>
-        </button>
+        <div className="md:hidden shrink-0 px-3 py-2 border-t border-[#242f2a] bg-[#0e1210] flex items-center justify-between gap-2">
+          <span className="text-[13px] text-[#98a8a0] truncate">
+            已选：<strong className="text-[#f1f4f2] font-medium">{selectedNode.title}</strong>
+          </span>
+          <button
+            type="button"
+            onClick={() => setMobileInspectorOpen(true)}
+            className="flex items-center gap-1.5 px-3 py-1.5 rounded-md bg-[#161d1a] border border-[#df9e42]/70 text-[#f1f4f2] text-[13px] font-medium shrink-0 cursor-pointer"
+          >
+            <SlidersHorizontal className="w-3.5 h-3.5 text-[#df9e42]" />
+            <span>编辑参数</span>
+          </button>
+        </div>
       )}
+
       {mobileInspectorOpen && (
         <div
           className="md:hidden fixed inset-0 z-40 bg-black/70 flex flex-col justify-end"
@@ -114,18 +136,18 @@ export const App: React.FC = () => {
 
       <MobileBottomNav />
 
-      {/* Modals */}
+      {/* Modals: EngineConfigModal conditionally mounted & session-keyed so close/switch/logout destroys drafts! */}
       <ApprovalModal />
       <ABComparatorModal />
-      <EngineConfigModal />
+      {openModal === "engine" && <EngineConfigModal key={`${tenantId}:${sessionEpoch}`} />}
       <ExportImportModal />
       <FeedbackModal />
 
-      {/* Crisp Non-Intrusive Toast Banner */}
+      {/* Non-Overlapping Toast Banner */}
       {toast && (
         <div
           role="status"
-          className={`fixed bottom-[72px] md:bottom-5 left-1/2 -translate-x-1/2 z-50 max-w-[92vw] md:max-w-[540px] px-4 py-2.5 rounded-lg border shadow-xl flex items-center gap-3 text-[13px] ${
+          className={`fixed top-[60px] md:top-auto md:bottom-5 left-1/2 -translate-x-1/2 z-50 max-w-[92vw] md:max-w-[540px] px-4 py-2.5 rounded-lg border shadow-xl flex items-center gap-3 text-[13px] ${
             toast.tone === "error"
               ? "bg-[#261412] border-[#d15b4b]/60 text-[#f5c0b8]"
               : toast.tone === "warning"

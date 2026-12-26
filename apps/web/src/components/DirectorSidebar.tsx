@@ -9,10 +9,12 @@ import {
   compileCameraPrompt,
   formatUnits,
   type AspectRatio,
+  type AssetNodeConfig,
   type CameraNodeConfig,
   type EnhanceMode,
   type ImageNodeConfig,
   type MasterNodeConfig,
+  type ScriptNodeConfig,
   type VideoNodeConfig,
   type VideoTier,
 } from "@deer-studio/core";
@@ -49,7 +51,7 @@ export const DirectorSidebar: React.FC<{ forcedTab?: "director" | "inspector" | 
     deleteNode,
     requestQuoteForNodes,
     openABCompare,
-    reconcileUnknownRuns,
+    reconcilePendingRuns,
     testCrossTenantMergeGuard,
   } = useStudioStore();
 
@@ -64,9 +66,11 @@ export const DirectorSidebar: React.FC<{ forcedTab?: "director" | "inspector" | 
     setInput("");
   };
 
+  const canUndoCurrentProject =
+    lastAppliedUndoGraph !== null && lastAppliedUndoGraph.projectId === graph.projectId;
+
   return (
     <aside className="h-full flex flex-col bg-[#101513] border-l border-[#242f2a] min-w-0">
-      {/* Compact Tab Bar (hidden when mobile forcedTab is active) */}
       {!forcedTab && (
         <div className="h-[44px] shrink-0 border-b border-[#242f2a] px-3 flex items-center gap-1">
           {(
@@ -96,9 +100,9 @@ export const DirectorSidebar: React.FC<{ forcedTab?: "director" | "inspector" | 
       {tab === "director" && (
         <div className="flex-1 min-h-0 flex flex-col">
           <div className="flex-1 overflow-y-auto p-4 space-y-3">
-            {lastAppliedUndoGraph && (
+            {canUndoCurrentProject && (
               <div className="flex items-center justify-between gap-2 px-3 py-2 rounded-md bg-[#19201d] border border-[#242f2a] text-[13px]">
-                <span className="text-[#c5d0ca]">已应用导演画布提案</span>
+                <span className="text-[#c5d0ca]">已应用当前工程的画布提案</span>
                 <button
                   type="button"
                   onClick={undoLastProposal}
@@ -123,7 +127,8 @@ export const DirectorSidebar: React.FC<{ forcedTab?: "director" | "inspector" | 
                 {m.proposal && (
                   <div className="mt-3 pt-2.5 border-t border-[#242f2a] space-y-2">
                     <div className="text-[13px] font-medium text-[#df9e42]">
-                      plan_canvas 候选变更（基线 r{m.proposal.plan.baseRevision}，仅改结构不扣费）
+                      plan_canvas 候选变更（基线 r{m.proposal.plan.baseRevision}
+                      {m.proposal.repairedOnce ? " · 经单次修复" : ""}，仅改结构不扣费）
                     </div>
                     <ul className="space-y-1 text-[13px] text-[#98a8a0]">
                       {m.proposal.summaryLines.map((line, i) => (
@@ -151,18 +156,18 @@ export const DirectorSidebar: React.FC<{ forcedTab?: "director" | "inspector" | 
             ))}
           </div>
 
-          <div className="shrink-0 border-t border-[#242f2a] p-3 space-y-2.5 bg-[#0e1210]">
+          <div className="shrink-0 border-t border-[#242f2a] p-3 space-y-2 bg-[#0e1210]">
             <div className="flex flex-wrap gap-1.5">
               {[
-                { label: "音乐 MV 宫格提案", prompt: "请规划一个赛博雨夜音乐 MV 5秒卡点定妆宫格" },
-                { label: "短剧三视图防串脸", prompt: "请规划古风短剧女主单角色三视图与首镜精准接线" },
-                { label: "新增首帧驱动镜头", prompt: "雪夜壁炉旁小驯鹿摇铃特写镜头" },
+                { label: "音乐 MV 宫格", prompt: "请规划赛博雨夜音乐 MV 5秒卡点定妆宫格" },
+                { label: "短剧三视图", prompt: "请规划古风短剧女主单角色三视图与首镜精准接线" },
+                { label: "新增首帧镜头", prompt: "雪夜壁炉旁小驯鹿摇铃特写镜头" },
               ].map((tpl) => (
                 <button
                   key={tpl.label}
                   type="button"
                   onClick={() => sendDirectorPrompt(tpl.prompt)}
-                  className="px-2.5 py-1 rounded-md bg-[#161d1a] border border-[#242f2a] hover:border-[#34433c] text-[13px] text-[#c5d0ca] transition-[border-color] duration-150 cursor-pointer"
+                  className="px-2.5 py-1 rounded-md bg-[#161d1a] border border-[#242f2a] hover:border-[#34433c] text-[13px] text-[#c5d0ca] cursor-pointer"
                 >
                   {tpl.label}
                 </button>
@@ -179,7 +184,7 @@ export const DirectorSidebar: React.FC<{ forcedTab?: "director" | "inspector" | 
               <button
                 type="submit"
                 aria-label="发送导演指令"
-                className="p-2 rounded-md bg-[#df9e42] text-[#0b0e0d] hover:bg-[#eab05c] transition-colors duration-150 cursor-pointer shrink-0"
+                className="p-2 rounded-md bg-[#df9e42] text-[#0b0e0d] hover:bg-[#eab05c] cursor-pointer shrink-0"
               >
                 <Send className="w-4 h-4" />
               </button>
@@ -188,11 +193,11 @@ export const DirectorSidebar: React.FC<{ forcedTab?: "director" | "inspector" | 
         </div>
       )}
 
-      {/* TAB 2: NODE INSPECTOR */}
+      {/* TAB 2: FULL NODE INSPECTOR (Covers ALL 6 kinds: script, asset, camera, image, video, master!) */}
       {tab === "inspector" && (
         <div className="flex-1 overflow-y-auto p-4 space-y-4">
           {!selectedNode ? (
-            <p className="text-[14px] text-[#98a8a0]">在左侧分镜流或画布点击任意节点即可编辑参数。</p>
+            <p className="text-[14px] text-[#98a8a0]">点击任意分镜或画布节点即可编辑参数。</p>
           ) : (
             <>
               <div className="flex items-center justify-between gap-2 pb-2.5 border-b border-[#242f2a]">
@@ -213,10 +218,119 @@ export const DirectorSidebar: React.FC<{ forcedTab?: "director" | "inspector" | 
               </div>
 
               <div className="text-[13px] text-[#98a8a0]">
-                别名 <code className="text-[#f1f4f2]">{selectedNode.alias}</code> · 类型 {selectedNode.kind}
+                别名 <code className="text-[#f1f4f2]">{selectedNode.alias}</code> · 类型{" "}
+                {selectedNode.kind}
               </div>
 
-              {/* Camera Node Controls */}
+              {/* Script Node Editor (Fixes Codex blank mobile drawer on default script node!) */}
+              {selectedNode.kind === "script" && (() => {
+                const cfg = selectedNode.config as ScriptNodeConfig;
+                return (
+                  <div className="space-y-3">
+                    <label className="block space-y-1">
+                      <span className="text-[13px] text-[#98a8a0]">故事大纲与分镜摘要</span>
+                      <textarea
+                        rows={4}
+                        value={cfg.summary}
+                        onChange={(e) => updateNodeConfig(selectedNode.id, { summary: e.target.value })}
+                        className="w-full rounded-md bg-[#161d1a] border border-[#242f2a] p-2.5 text-[14px] text-[#f1f4f2] focus:outline-none focus:border-[#df9e42]"
+                      />
+                    </label>
+                    <div className="space-y-2">
+                      <div className="flex items-center justify-between">
+                        <span className="text-[13px] text-[#98a8a0]">
+                          角色设定（{cfg.characters.length}）
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            updateNodeConfig(selectedNode.id, {
+                              characters: [
+                                ...cfg.characters,
+                                {
+                                  id: `char_${Date.now().toString(36)}`,
+                                  name: `新角色 ${cfg.characters.length + 1}`,
+                                  visualTraits: "请描述外貌、服装与标志特征",
+                                },
+                              ],
+                            })
+                          }
+                          className="text-[13px] text-[#df9e42] hover:underline cursor-pointer"
+                        >
+                          + 添加角色
+                        </button>
+                      </div>
+                      {cfg.characters.map((ch, idx) => (
+                        <div
+                          key={ch.id}
+                          className="p-2.5 rounded-md bg-[#0e1210] border border-[#242f2a] space-y-1.5"
+                        >
+                          <input
+                            type="text"
+                            value={ch.name}
+                            onChange={(e) => {
+                              const next = cfg.characters.map((c, i) =>
+                                i === idx ? { ...c, name: e.target.value } : c,
+                              );
+                              updateNodeConfig(selectedNode.id, { characters: next });
+                            }}
+                            className="w-full bg-transparent text-[14px] font-medium text-[#f1f4f2] focus:outline-none"
+                          />
+                          <textarea
+                            rows={2}
+                            value={ch.visualTraits}
+                            onChange={(e) => {
+                              const next = cfg.characters.map((c, i) =>
+                                i === idx ? { ...c, visualTraits: e.target.value } : c,
+                              );
+                              updateNodeConfig(selectedNode.id, { characters: next });
+                            }}
+                            className="w-full rounded bg-[#161d1a] border border-[#242f2a] p-2 text-[13px] text-[#c5d0ca]"
+                          />
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                );
+              })()}
+
+              {/* Asset Node Editor */}
+              {selectedNode.kind === "asset" && (() => {
+                const cfg = selectedNode.config as AssetNodeConfig;
+                return (
+                  <div className="space-y-3">
+                    <label className="block space-y-1">
+                      <span className="text-[13px] text-[#98a8a0]">素材类型</span>
+                      <select
+                        value={cfg.mediaKind}
+                        onChange={(e) =>
+                          updateNodeConfig(selectedNode.id, {
+                            mediaKind: e.target.value as AssetNodeConfig["mediaKind"],
+                          })
+                        }
+                        className="w-full rounded-md bg-[#161d1a] border border-[#242f2a] px-2.5 py-2 text-[14px] text-[#f1f4f2]"
+                      >
+                        <option value="image">参考图片</option>
+                        <option value="audio">参考音频 / 配乐</option>
+                        <option value="video">参考视频</option>
+                        <option value="note">分镜便签</option>
+                      </select>
+                    </label>
+                    <label className="block space-y-1">
+                      <span className="text-[13px] text-[#98a8a0]">素材备注 / 便签正文</span>
+                      <textarea
+                        rows={4}
+                        value={cfg.noteText ?? ""}
+                        onChange={(e) => updateNodeConfig(selectedNode.id, { noteText: e.target.value })}
+                        placeholder="输入素材用途说明或便签内容…"
+                        className="w-full rounded-md bg-[#161d1a] border border-[#242f2a] p-2.5 text-[14px] text-[#f1f4f2]"
+                      />
+                    </label>
+                  </div>
+                );
+              })()}
+
+              {/* Camera Node Editor */}
               {selectedNode.kind === "camera" && (() => {
                 const cfg = selectedNode.config as CameraNodeConfig;
                 const compiled = compileCameraPrompt(cfg);
@@ -239,7 +353,7 @@ export const DirectorSidebar: React.FC<{ forcedTab?: "director" | "inspector" | 
                           onChange={(e) =>
                             updateNodeConfig(selectedNode.id, { [field.key]: e.target.value })
                           }
-                          className="w-full rounded-md bg-[#161d1a] border border-[#242f2a] px-2.5 py-2 text-[14px] text-[#f1f4f2] focus:outline-none focus:border-[#df9e42]"
+                          className="w-full rounded-md bg-[#161d1a] border border-[#242f2a] px-2.5 py-2 text-[14px] text-[#f1f4f2]"
                         >
                           {field.options.map((opt) => (
                             <option key={opt.value} value={opt.value}>
@@ -257,7 +371,7 @@ export const DirectorSidebar: React.FC<{ forcedTab?: "director" | "inspector" | 
                         onChange={(e) =>
                           updateNodeConfig(selectedNode.id, { customSuffix: e.target.value })
                         }
-                        className="w-full rounded-md bg-[#161d1a] border border-[#242f2a] p-2.5 text-[13px] text-[#f1f4f2] focus:outline-none focus:border-[#df9e42]"
+                        className="w-full rounded-md bg-[#161d1a] border border-[#242f2a] p-2.5 text-[13px] text-[#f1f4f2]"
                       />
                     </label>
                     <div className="p-3 rounded-md bg-[#0b0e0d] border border-[#242f2a] space-y-1">
@@ -268,7 +382,7 @@ export const DirectorSidebar: React.FC<{ forcedTab?: "director" | "inspector" | 
                 );
               })()}
 
-              {/* Image Node Controls */}
+              {/* Image Node Editor */}
               {selectedNode.kind === "image" && (() => {
                 const cfg = selectedNode.config as ImageNodeConfig;
                 return (
@@ -279,7 +393,7 @@ export const DirectorSidebar: React.FC<{ forcedTab?: "director" | "inspector" | 
                         rows={4}
                         value={cfg.prompt}
                         onChange={(e) => updateNodeConfig(selectedNode.id, { prompt: e.target.value })}
-                        className="w-full rounded-md bg-[#161d1a] border border-[#242f2a] p-2.5 text-[14px] text-[#f1f4f2] focus:outline-none focus:border-[#df9e42]"
+                        className="w-full rounded-md bg-[#161d1a] border border-[#242f2a] p-2.5 text-[14px] text-[#f1f4f2]"
                       />
                     </label>
                     <label className="block space-y-1">
@@ -300,17 +414,17 @@ export const DirectorSidebar: React.FC<{ forcedTab?: "director" | "inspector" | 
                     </label>
                     <button
                       type="button"
-                      onClick={() => requestQuoteForNodes([selectedNode.id])}
-                      className="w-full flex items-center justify-center gap-1.5 py-2 rounded-md bg-[#df9e42] text-[#0b0e0d] text-[14px] font-semibold hover:bg-[#eab05c] transition-colors duration-150 cursor-pointer"
+                      onClick={() => void requestQuoteForNodes([selectedNode.id])}
+                      className="w-full flex items-center justify-center gap-1.5 py-2 rounded-md bg-[#df9e42] text-[#0b0e0d] text-[14px] font-semibold hover:bg-[#eab05c] cursor-pointer"
                     >
                       <Play className="w-4 h-4" />
-                      <span>服务端询价并生成</span>
+                      <span>模拟询价并生成</span>
                     </button>
                   </div>
                 );
               })()}
 
-              {/* Video Node Controls */}
+              {/* Video Node Editor */}
               {selectedNode.kind === "video" && (() => {
                 const cfg = selectedNode.config as VideoNodeConfig;
                 return (
@@ -321,7 +435,7 @@ export const DirectorSidebar: React.FC<{ forcedTab?: "director" | "inspector" | 
                         rows={4}
                         value={cfg.prompt}
                         onChange={(e) => updateNodeConfig(selectedNode.id, { prompt: e.target.value })}
-                        className="w-full rounded-md bg-[#161d1a] border border-[#242f2a] p-2.5 text-[14px] text-[#f1f4f2] focus:outline-none focus:border-[#df9e42]"
+                        className="w-full rounded-md bg-[#161d1a] border border-[#242f2a] p-2.5 text-[14px] text-[#f1f4f2]"
                       />
                     </label>
                     <div className="grid grid-cols-2 gap-2.5">
@@ -391,23 +505,23 @@ export const DirectorSidebar: React.FC<{ forcedTab?: "director" | "inspector" | 
                     </div>
                     {cfg.ratio !== "16:9" && cfg.inlineEnhance !== "none" && (
                       <div className="p-2.5 rounded-md bg-[#d15b4b]/15 border border-[#d15b4b]/50 text-[13px] text-[#f0a599]">
-                        当前精修仅开放 16:9；{cfg.ratio} 竖屏/方片需待 SeedVR2 v2.1.0 内部补边裁剪实测通过后放行。
+                        当前精修仅开放 16:9；{cfg.ratio} 竖屏/方片需待 SeedVR2 v2.1.0 补边裁剪实测通过后放行。
                       </div>
                     )}
                     <div className="flex items-center gap-2 pt-1">
                       <button
                         type="button"
-                        onClick={() => requestQuoteForNodes([selectedNode.id])}
-                        className="flex-1 flex items-center justify-center gap-1.5 py-2 rounded-md bg-[#df9e42] text-[#0b0e0d] text-[14px] font-semibold hover:bg-[#eab05c] transition-colors duration-150 cursor-pointer"
+                        onClick={() => void requestQuoteForNodes([selectedNode.id])}
+                        className="flex-1 flex items-center justify-center gap-1.5 py-2 rounded-md bg-[#df9e42] text-[#0b0e0d] text-[14px] font-semibold hover:bg-[#eab05c] cursor-pointer"
                       >
                         <Play className="w-4 h-4" />
-                        <span>服务端询价</span>
+                        <span>模拟询价</span>
                       </button>
                       {selectedNode.enhancedPreviewUrl && (
                         <button
                           type="button"
                           onClick={() => openABCompare(selectedNode.id)}
-                          className="px-3 py-2 rounded-md bg-[#19201d] border border-[#34433c] text-[#3ca374] text-[13px] font-medium cursor-pointer"
+                          className="px-3 py-2 rounded-md bg-[#19201d] border border-[#34433c] text-[#3ca374] cursor-pointer"
                         >
                           <Columns2 className="w-4 h-4" />
                         </button>
@@ -417,13 +531,15 @@ export const DirectorSidebar: React.FC<{ forcedTab?: "director" | "inspector" | 
                 );
               })()}
 
-              {/* Master Node Controls */}
+              {/* Master Node Editor */}
               {selectedNode.kind === "master" && (() => {
                 const cfg = selectedNode.config as MasterNodeConfig;
                 return (
                   <div className="space-y-3">
                     <label className="block space-y-1">
-                      <span className="text-[13px] text-[#98a8a0]">独立精修档位（单独定价，保留原片不可变）</span>
+                      <span className="text-[13px] text-[#98a8a0]">
+                        独立精修档位（按叠化后输出成片时长计费，校验全部源片段画幅）
+                      </span>
                       <select
                         value={cfg.enhanceMode}
                         onChange={(e) =>
@@ -439,7 +555,7 @@ export const DirectorSidebar: React.FC<{ forcedTab?: "director" | "inspector" | 
                     </label>
                     <button
                       type="button"
-                      onClick={() => requestQuoteForNodes([selectedNode.id])}
+                      onClick={() => void requestQuoteForNodes([selectedNode.id])}
                       className="w-full py-2 rounded-md bg-[#df9e42] text-[#0b0e0d] text-[14px] font-semibold hover:bg-[#eab05c] cursor-pointer"
                     >
                       询价并执行合片
@@ -455,11 +571,10 @@ export const DirectorSidebar: React.FC<{ forcedTab?: "director" | "inspector" | 
       {/* TAB 3: RUN HISTORY, RECOVERY & INTEGER LEDGER */}
       {tab === "ledger" && (
         <div className="flex-1 overflow-y-auto p-4 space-y-5">
-          {/* Quota Summary */}
           <div className="p-3.5 rounded-lg bg-[#141a17] border border-[#242f2a] space-y-2">
             <div className="flex items-center justify-between">
               <span className="text-[14px] font-semibold text-[#f1f4f2]">{usage.label}</span>
-              <span className="text-[13px] text-[#98a8a0]">整数加权毫秒账本</span>
+              <span className="text-[13px] text-[#98a8a0]">持久化模拟账本</span>
             </div>
             <div className="grid grid-cols-3 gap-2 pt-1 tabular-nums">
               <div>
@@ -477,38 +592,29 @@ export const DirectorSidebar: React.FC<{ forcedTab?: "director" | "inspector" | 
             </div>
           </div>
 
-          {/* Recovery & Security Drill Actions */}
-          <div className="space-y-2">
-            {runs.some((r) => r.status === "unknown") && (
-              <button
-                type="button"
-                onClick={() => void reconcileUnknownRuns()}
-                className="w-full flex items-center justify-center gap-2 py-2 px-3 rounded-md bg-[#df9e42] text-[#0b0e0d] text-[13px] font-semibold hover:bg-[#eab05c] cursor-pointer"
-              >
-                <RefreshCw className="w-4 h-4" />
-                <span>按原幂等键核对并恢复未知状态原单</span>
-              </button>
-            )}
+          {runs.some((r) => r.status === "unknown") && (
             <button
               type="button"
-              onClick={testCrossTenantMergeGuard}
-              className="w-full flex items-center justify-center gap-2 py-2 px-3 rounded-md bg-[#19201d] border border-[#34433c] text-[#c5d0ca] text-[13px] hover:text-[#f1f4f2] cursor-pointer"
+              onClick={() => void reconcilePendingRuns(true)}
+              className="w-full flex items-center justify-center gap-2 py-2 px-3 rounded-md bg-[#df9e42] text-[#0b0e0d] text-[13px] font-semibold hover:bg-[#eab05c] cursor-pointer"
             >
-              <ShieldCheck className="w-4 h-4 text-[#3ca374]" />
-              <span>演练跨租户合片防串读校验</span>
+              <RefreshCw className="w-4 h-4" />
+              <span>按原幂等键核对并恢复未知状态原单</span>
             </button>
-          </div>
+          )}
 
           {/* Run Records */}
           <div className="space-y-2">
             <h3 className="text-[14px] font-semibold text-[#f1f4f2]">运行记录（NodeRun 独立历史）</h3>
             {runs.length === 0 ? (
-              <p className="text-[13px] text-[#98a8a0]">暂无运行记录。在左侧任意节点点击「询价执行」可体验审批、断网恢复与互斥终态账本。</p>
+              <p className="text-[13px] text-[#98a8a0]">暂无运行记录。</p>
             ) : (
               runs.slice(0, 12).map((r) => (
                 <div key={r.runId} className="p-3 rounded-md bg-[#141a17] border border-[#242f2a] space-y-1 text-[13px]">
                   <div className="flex items-center justify-between gap-2">
-                    <span className="font-medium text-[#f1f4f2]">{r.nodeAlias} · {r.resolvedRoute}</span>
+                    <span className="font-medium text-[#f1f4f2]">
+                      {r.nodeAlias} · {r.resolvedRoute}
+                    </span>
                     <span
                       className={`font-medium ${
                         r.status === "unknown"
@@ -524,7 +630,7 @@ export const DirectorSidebar: React.FC<{ forcedTab?: "director" | "inspector" | 
                     </span>
                   </div>
                   <div className="text-[#98a8a0] tabular-nums">
-                    报价 {r.quotedWeightedMs.toLocaleString()} wms（{formatUnits(r.quotedWeightedMs)} 支）
+                    {r.quotedWeightedMs.toLocaleString()} wms（{formatUnits(r.quotedWeightedMs)} 支）
                     {r.remoteJobId ? ` · ${r.remoteJobId}` : ""}
                   </div>
                   {r.staleReason && (
@@ -542,7 +648,7 @@ export const DirectorSidebar: React.FC<{ forcedTab?: "director" | "inspector" | 
           {/* Ledger Entries */}
           {ledger.length > 0 && (
             <div className="space-y-2">
-              <h3 className="text-[14px] font-semibold text-[#f1f4f2]">互斥终态账本流水（settled XOR released）</h3>
+              <h3 className="text-[14px] font-semibold text-[#f1f4f2]">互斥终态账本（settled XOR released）</h3>
               <div className="space-y-1.5">
                 {ledger
                   .slice()
@@ -564,6 +670,37 @@ export const DirectorSidebar: React.FC<{ forcedTab?: "director" | "inspector" | 
               </div>
             </div>
           )}
+
+          {/* Local Debug Drills tucked neatly in collapsible disclosure */}
+          <details className="rounded-lg bg-[#0e1210] border border-[#242f2a] px-3.5 py-2.5 text-[13px]">
+            <summary className="cursor-pointer text-[#98a8a0] hover:text-[#f1f4f2]">
+              M1a 本地安全与容错调试演练
+            </summary>
+            <div className="mt-2.5 pt-2.5 border-t border-[#1e2723] space-y-2">
+              <button
+                type="button"
+                onClick={() => void testCrossTenantMergeGuard()}
+                className="w-full flex items-center justify-center gap-1.5 py-1.5 px-3 rounded bg-[#161d1a] border border-[#34433c] text-[#c5d0ca] cursor-pointer"
+              >
+                <ShieldCheck className="w-4 h-4 text-[#3ca374]" />
+                <span>演练跨租户合片防串读拦截</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => sendDirectorPrompt("单次修复成功测试", "ok_after_repair")}
+                className="w-full py-1.5 px-3 rounded bg-[#161d1a] border border-[#242f2a] text-[#c5d0ca] cursor-pointer"
+              >
+                演练导演单次自动修复（首错 → 修复通过）
+              </button>
+              <button
+                type="button"
+                onClick={() => sendDirectorPrompt("单次修复仍错测试", "fail_after_repair")}
+                className="w-full py-1.5 px-3 rounded bg-[#161d1a] border border-[#242f2a] text-[#c5d0ca] cursor-pointer"
+              >
+                演练导演单次修复失败（拦截不应用）
+              </button>
+            </div>
+          </details>
         </div>
       )}
     </aside>

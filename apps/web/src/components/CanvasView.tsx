@@ -1,4 +1,4 @@
-import React, { memo, useCallback, useMemo } from "react";
+import React, { memo, useCallback, useEffect, useMemo } from "react";
 import {
   Background,
   BackgroundVariant,
@@ -7,6 +7,7 @@ import {
   MiniMap,
   Position,
   ReactFlow,
+  useNodesState,
   type Connection,
   type Edge,
   type Node,
@@ -24,6 +25,8 @@ import { useStudioStore } from "@/store/useStudioStore";
 
 interface StudioFlowNodeData extends Record<string, unknown> {
   node: CanvasNode;
+  resolvedPreviewUrl?: string;
+  hasCompare: boolean;
   runStatus?: string;
   stale?: boolean;
   onQuote: (nodeId: string) => void;
@@ -40,7 +43,7 @@ const KIND_LABELS: Record<StudioNodeKind, string> = {
 };
 
 const StudioNodeCard = memo(({ data, selected }: NodeProps<Node<StudioFlowNodeData>>) => {
-  const { node, runStatus, stale, onQuote, onCompare } = data;
+  const { node, resolvedPreviewUrl, hasCompare, runStatus, stale, onQuote, onCompare } = data;
   const canExecute = node.kind === "image" || node.kind === "video" || node.kind === "master";
 
   const statusTone =
@@ -67,7 +70,6 @@ const StudioNodeCard = memo(({ data, selected }: NodeProps<Node<StudioFlowNodeDa
         selected ? "border-[#df9e42]" : statusTone
       }`}
     >
-      {/* Typed Left Target Handles */}
       {node.kind === "image" && (
         <>
           <Handle type="target" position={Position.Left} id="prompt" style={{ top: "28%" }} title="提示词输入" />
@@ -90,26 +92,23 @@ const StudioNodeCard = memo(({ data, selected }: NodeProps<Node<StudioFlowNodeDa
         </>
       )}
 
-      {/* Node Header */}
       <div className="px-3 py-2 border-b border-[#242f2a] flex items-center justify-between gap-2">
         <span className="text-[13px] font-semibold text-[#f1f4f2] truncate">{node.title}</span>
         <span className="text-[12px] text-[#98a8a0] shrink-0">{KIND_LABELS[node.kind]}</span>
       </div>
 
-      {/* Cover Image Only (Codex perf rule: NEVER mount <video> directly inside canvas nodes!) */}
-      {node.previewUrl && (
+      {resolvedPreviewUrl && (
         <div className="aspect-video bg-[#0b0e0d] border-b border-[#242f2a]">
-          <img src={node.previewUrl} alt={node.title} className="w-full h-full object-cover" draggable={false} />
+          <img src={resolvedPreviewUrl} alt={node.title} className="w-full h-full object-cover" draggable={false} />
         </div>
       )}
 
-      {/* Compact Footer */}
       <div className="px-3 py-2 flex items-center justify-between gap-2">
         <span className="text-[12px] text-[#98a8a0] truncate tabular-nums">
           {stale ? "上游已改 · 待重算" : runStatus === "unknown" ? "待核对 (unknown)" : metaLine}
         </span>
         <div className="flex items-center gap-2 shrink-0">
-          {node.enhancedPreviewUrl && (
+          {hasCompare && (
             <button
               type="button"
               onClick={(e) => {
@@ -138,7 +137,6 @@ const StudioNodeCard = memo(({ data, selected }: NodeProps<Node<StudioFlowNodeDa
         </div>
       </div>
 
-      {/* Right Source Handle */}
       {node.kind !== "master" && <Handle type="source" position={Position.Right} id="out" />}
     </div>
   );
@@ -149,6 +147,7 @@ const NODE_TYPES = { studioNode: StudioNodeCard };
 export const CanvasView: React.FC = () => {
   const {
     graph,
+    resolvedAssetUrls,
     runs,
     selectedNodeId,
     selectNode,
@@ -159,13 +158,17 @@ export const CanvasView: React.FC = () => {
     openABCompare,
   } = useStudioStore();
 
-  const onQuote = useCallback((id: string) => requestQuoteForNodes([id]), [requestQuoteForNodes]);
+  const onQuote = useCallback((id: string) => void requestQuoteForNodes([id]), [requestQuoteForNodes]);
   const onCompare = useCallback((id: string) => openABCompare(id), [openABCompare]);
 
-  const flowNodes: Node<StudioFlowNodeData>[] = useMemo(
+  const syncedNodes: Node<StudioFlowNodeData>[] = useMemo(
     () =>
       graph.nodes.map((n) => {
         const latest = runs.find((r) => r.nodeId === n.id && r.projectId === graph.projectId);
+        const resolvedPreviewUrl = (n.previewUrl && resolvedAssetUrls[n.previewUrl]) || n.previewUrl;
+        const hasCompare = Boolean(
+          n.enhancedPreviewUrl || (latest?.artifactIds.orig && latest?.artifactIds.enhanced),
+        );
         return {
           id: n.id,
           type: "studioNode",
@@ -173,6 +176,8 @@ export const CanvasView: React.FC = () => {
           selected: selectedNodeId === n.id,
           data: {
             node: n,
+            resolvedPreviewUrl,
+            hasCompare,
             runStatus: latest?.status,
             stale: Boolean(latest?.staleReason),
             onQuote,
@@ -180,8 +185,16 @@ export const CanvasView: React.FC = () => {
           },
         };
       }),
-    [graph.nodes, graph.projectId, runs, selectedNodeId, onQuote, onCompare],
+    [graph.nodes, graph.projectId, resolvedAssetUrls, runs, selectedNodeId, onQuote, onCompare],
   );
+
+  // Smooth local React Flow node state so dragging tracks pointer smoothly frame-by-frame,
+  // while committing position to Zustand & IndexedDB ONCE on drag stop (Codex Round-1 UX fix!).
+  const [nodes, setNodes, onNodesChange] = useNodesState<Node<StudioFlowNodeData>>(syncedNodes);
+
+  useEffect(() => {
+    setNodes(syncedNodes);
+  }, [syncedNodes, setNodes]);
 
   const flowEdges: Edge[] = useMemo(
     () =>
@@ -217,8 +230,7 @@ export const CanvasView: React.FC = () => {
 
   return (
     <div className="relative h-full w-full bg-[#0b0e0d]">
-      {/* Compact Add-Node Rail */}
-      <div className="absolute top-3 left-3 z-10 flex flex-wrap items-center gap-1.5 bg-[#121715]/95 border border-[#242f2a] rounded-lg px-2 py-1.5">
+      <div className="absolute top-3 left-3 z-10 flex flex-wrap items-center gap-1.5 bg-[#121715]/95 border border-[#242f2a] rounded-lg px-2 py-1.5 max-w-[calc(100%-24px)]">
         {(["script", "camera", "image", "video", "master", "asset"] as StudioNodeKind[]).map((kind) => (
           <button
             key={kind}
@@ -232,15 +244,15 @@ export const CanvasView: React.FC = () => {
         ))}
       </div>
 
-      {/* Layout vs Content Revision Readout (verifies Codex non-invalidation invariant!) */}
       <div className="absolute bottom-3 left-3 z-10 px-2.5 py-1 rounded-md bg-[#121715]/90 border border-[#242f2a] text-[12px] text-[#98a8a0] tabular-nums pointer-events-none">
         内容版本 r{graph.contentRevision} · 排版版本 L{graph.layoutRevision}（拖动不作废报价）
       </div>
 
       <ReactFlow
-        nodes={flowNodes}
+        nodes={nodes}
         edges={flowEdges}
         nodeTypes={NODE_TYPES}
+        onNodesChange={onNodesChange}
         minZoom={0.22}
         maxZoom={1.6}
         fitView

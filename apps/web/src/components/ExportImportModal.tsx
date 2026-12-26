@@ -1,6 +1,6 @@
 import React, { useEffect, useRef, useState } from "react";
 import { BRAND } from "@deer-studio/core";
-import { Download, FileJson, FolderArchive, Upload, X } from "lucide-react";
+import { FileJson, FolderArchive, Upload, X } from "lucide-react";
 import { probeBrowserStorage } from "@/lib/db";
 import { useStudioStore } from "@/store/useStudioStore";
 
@@ -37,17 +37,25 @@ export const ExportImportModal: React.FC = () => {
   const handleExportManifest = () => {
     const json = exportManifest();
     downloadBlob(new Blob([json], { type: "application/json" }), `${graph.projectId}${BRAND.manifestExt}`);
-    pushToast("success", "已导出脱敏结构清单（已自动剔除全部密钥、审批凭据与临时签名链接）。");
+    pushToast("success", "已导出脱敏结构清单（剔除了密钥、审批凭据与临时签名链接）。");
   };
 
   const handleExportZip = async () => {
     setBusy(true);
     try {
-      const bytes = await exportBundleZip();
+      const { bytes, missingRefs } = await exportBundleZip();
       const copy = new Uint8Array(bytes.byteLength);
       copy.set(bytes);
       downloadBlob(new Blob([copy], { type: "application/zip" }), `${graph.projectId}${BRAND.bundleExt}`);
-      pushToast("success", "已导出完整离线工程包（含相对路径素材与逐文件 SHA-256 校验值）。");
+      if (missingRefs.length > 0) {
+        const msg = `已导出工程包，但有 ${missingRefs.length} 份引用素材在本地缺失（${missingRefs.join(", ")}），此包非完整包。`;
+        setStatusMsg(msg);
+        pushToast("warning", msg);
+      } else {
+        const msg = "已从本地素材库打包导出工程包（含全部相对路径素材与 SHA-256 校验值）。";
+        setStatusMsg(msg);
+        pushToast("success", msg);
+      }
     } finally {
       setBusy(false);
     }
@@ -89,13 +97,15 @@ export const ExportImportModal: React.FC = () => {
 
         <div className="p-5 space-y-4">
           <div className="p-3.5 rounded-lg bg-[#0e1210] border border-[#242f2a] text-[13px] text-[#98a8a0] space-y-1">
-            <div>当前工程：<span className="text-[#f1f4f2] font-medium">{graph.title}</span></div>
+            <div>
+              当前工程：<span className="text-[#f1f4f2] font-medium">{graph.title}</span>
+            </div>
             <div className="tabular-nums">
               节点 {graph.nodes.length} 个 · 时间线片段 {graph.timeline.clips.length} 段（保留同素材复用与独立裁点）
             </div>
             {storageInfo && (
               <div className="tabular-nums">
-                本机浏览器配额：已用 {storageInfo.usageMiB} MiB / 估算上限 {storageInfo.quotaMiB} MiB
+                本机存储：已用 {storageInfo.usageMiB} MiB / 估算配额 {storageInfo.quotaMiB} MiB
               </div>
             )}
           </div>
@@ -112,7 +122,7 @@ export const ExportImportModal: React.FC = () => {
                 <span>导出结构清单 (.deer.json)</span>
               </div>
               <p className="text-[13px] text-[#98a8a0]">
-                轻量文本清单，不含大体积媒体；导入缺素材时提示重新关联。
+                轻量文本清单，不含大体积媒体；导入缺素材时明确列出缺失项。
               </p>
             </button>
 
@@ -124,10 +134,10 @@ export const ExportImportModal: React.FC = () => {
             >
               <div className="flex items-center gap-2 text-[14px] font-semibold text-[#f1f4f2]">
                 <FolderArchive className="w-4 h-4 text-[#df9e42]" />
-                <span>导出完整工程包 (.deer.zip)</span>
+                <span>导出工程包 (.deer.zip)</span>
               </div>
               <p className="text-[13px] text-[#98a8a0]">
-                打包清单 + 相对路径原素材 + SHA-256 校验值，支持离线跨设备迁移。
+                直接从本地 IndexedDB 素材库打包原字节与 SHA-256，支持完全离线往返。
               </p>
             </button>
           </div>
@@ -135,7 +145,7 @@ export const ExportImportModal: React.FC = () => {
           <div className="pt-3 border-t border-[#242f2a] space-y-2.5">
             <div className="text-[14px] font-semibold text-[#f1f4f2]">离线导入工程（默认作为新工程打开）</div>
             <p className="text-[13px] text-[#98a8a0]">
-              导入时严格校验 schemaVersion、拦截 `..` 路径穿越、校验字节上限与 SHA-256，绝不自动发起任何外部请求。
+              导入时严格校验节点/连线/裁段引用、拦截 `..` 路径穿越并校验 SHA-256，所有素材写入本地素材库。
             </p>
             <input
               ref={fileRef}
@@ -165,10 +175,9 @@ export const ExportImportModal: React.FC = () => {
           <button
             type="button"
             onClick={() => setOpenModal(null)}
-            className="flex items-center gap-1 px-4 py-1.5 rounded-md text-[14px] text-[#98a8a0] hover:text-[#f1f4f2] cursor-pointer"
+            className="px-4 py-1.5 rounded-md text-[14px] text-[#98a8a0] hover:text-[#f1f4f2] cursor-pointer"
           >
-            <Download className="w-4 h-4 hidden" />
-            <span>关闭</span>
+            关闭
           </button>
         </div>
       </div>

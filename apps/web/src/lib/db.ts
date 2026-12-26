@@ -1,5 +1,11 @@
 import Dexie, { type Table } from "dexie";
-import type { CanvasGraph, MediaArtifactMeta, NodeRun } from "@deer-studio/core";
+import type {
+  CanvasGraph,
+  ChaosMode,
+  MediaArtifactMeta,
+  NodeRun,
+  SerializedGatewaySnapshot,
+} from "@deer-studio/core";
 
 export interface StoredProjectRow {
   projectId: string;
@@ -21,26 +27,48 @@ export interface StoredArtifactRow {
   updatedAt: number;
 }
 
+export interface StoredGatewayStateRow {
+  id: "singleton";
+  snapshot: SerializedGatewaySnapshot;
+  /** Simulated server-side async completion schedule, surviving page reloads & tab switches. */
+  pendingJobsSchedule: Array<{
+    batchId: string;
+    chaosMode: ChaosMode;
+    completeAt: number;
+  }>;
+  updatedAt: number;
+}
+
+export interface StoredExecutionIntentRow {
+  /** Deterministic key: `${tenantId}::${projectId}::${scopeHash}` */
+  intentKey: string;
+  executionIntentId: string;
+  tenantId: string;
+  projectId: string;
+  createdAt: number;
+}
+
 class DeerStudioDB extends Dexie {
   projects!: Table<StoredProjectRow, string>;
   runs!: Table<StoredRunRow, string>;
   artifacts!: Table<StoredArtifactRow, string>;
+  gatewayState!: Table<StoredGatewayStateRow, string>;
+  executionIntents!: Table<StoredExecutionIntentRow, string>;
 
   constructor() {
-    super("deer_studio_local_v1");
+    super("deer_studio_local_v2");
     this.version(1).stores({
       projects: "projectId, tenantId, updatedAt",
       runs: "runId, tenantId, projectId, nodeId, idempotencyKey, status, updatedAt",
       artifacts: "artifactId, tenantId, updatedAt",
+      gatewayState: "id",
+      executionIntents: "intentKey, tenantId, projectId, createdAt",
     });
   }
 }
 
 export const studioDb = new DeerStudioDB();
 
-/**
- * Storage estimation helper (Codex audit: probe quota and never silently ignore storage pressure).
- */
 export async function probeBrowserStorage(): Promise<{
   usageMiB: number;
   quotaMiB: number;
