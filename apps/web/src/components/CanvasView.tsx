@@ -20,16 +20,19 @@ import type {
   TargetHandle,
   VideoNodeConfig,
 } from "@deer-studio/core";
-import { Columns2, Play, Plus } from "lucide-react";
+import { Columns2, Edit3, Play, Plus } from "lucide-react";
+import { isCustomerBetaMode } from "@/lib/appMode";
 import { useStudioStore } from "@/store/useStudioStore";
 
 interface StudioFlowNodeData extends Record<string, unknown> {
   node: CanvasNode;
   resolvedPreviewUrl?: string;
   hasCompare: boolean;
+  customerBeta: boolean;
   runStatus?: string;
   stale?: boolean;
   onQuote: (nodeId: string) => void;
+  onEdit: (nodeId: string) => void;
   onReconcile: () => void;
   onCompare: (nodeId: string) => void;
 }
@@ -44,7 +47,7 @@ const KIND_LABELS: Record<StudioNodeKind, string> = {
 };
 
 const StudioNodeCard = memo(({ data, selected }: NodeProps<Node<StudioFlowNodeData>>) => {
-  const { node, resolvedPreviewUrl, hasCompare, runStatus, stale, onQuote, onReconcile, onCompare } = data;
+  const { node, resolvedPreviewUrl, hasCompare, customerBeta, runStatus, stale, onQuote, onEdit, onReconcile, onCompare } = data;
   const canExecute = node.kind === "image" || node.kind === "video" || node.kind === "master";
   const isPending = runStatus === "unknown" || runStatus === "submitting" || runStatus === "running";
 
@@ -124,18 +127,32 @@ const StudioNodeCard = memo(({ data, selected }: NodeProps<Node<StudioFlowNodeDa
             </button>
           )}
           {canExecute && (
-            <button
-              type="button"
-              onClick={(e) => {
-                e.stopPropagation();
-                if (isPending) onReconcile();
-                else onQuote(node.id);
-              }}
-              className="flex items-center gap-1 text-[12px] font-semibold text-[#df9e42] hover:text-[#f3ba64] cursor-pointer"
-            >
-              <Play className="w-3 h-3" />
-              <span>{runStatus === "unknown" ? "核对原单" : isPending ? "执行中" : "询价"}</span>
-            </button>
+            customerBeta ? (
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onEdit(node.id);
+                }}
+                className="flex items-center gap-1 text-[12px] font-semibold text-[#df9e42] hover:text-[#f3ba64] cursor-pointer"
+              >
+                <Edit3 className="w-3 h-3" />
+                <span>编辑</span>
+              </button>
+            ) : (
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  if (isPending) onReconcile();
+                  else onQuote(node.id);
+                }}
+                className="flex items-center gap-1 text-[12px] font-semibold text-[#df9e42] hover:text-[#f3ba64] cursor-pointer"
+              >
+                <Play className="w-3 h-3" />
+                <span>{runStatus === "unknown" ? "核对原单" : isPending ? "执行中" : "询价"}</span>
+              </button>
+            )
           )}
         </div>
       </div>
@@ -154,6 +171,7 @@ export const CanvasView: React.FC = () => {
     runs,
     selectedNodeId,
     selectNode,
+    openNodeEditor,
     moveNodePosition,
     connectNodes,
     addQuickNode,
@@ -161,10 +179,12 @@ export const CanvasView: React.FC = () => {
     reconcilePendingRuns,
     openABCompare,
   } = useStudioStore();
+  const customerBeta = isCustomerBetaMode();
 
   const onQuote = useCallback((id: string) => void requestQuoteForNodes([id]), [requestQuoteForNodes]);
+  const onEdit = useCallback((id: string) => openNodeEditor(id), [openNodeEditor]);
   const onReconcile = useCallback(() => void reconcilePendingRuns(true), [reconcilePendingRuns]);
-  const onCompare = useCallback((id: string) => openABCompare(id), [openABCompare]);
+  const onCompare = useCallback((id: string) => openABCompare(id, customerBeta), [openABCompare, customerBeta]);
 
   const syncedNodes: Node<StudioFlowNodeData>[] = useMemo(
     () =>
@@ -183,15 +203,17 @@ export const CanvasView: React.FC = () => {
             node: n,
             resolvedPreviewUrl,
             hasCompare,
-            runStatus: latest?.status,
-            stale: Boolean(latest?.staleReason),
+            customerBeta,
+            runStatus: customerBeta ? undefined : latest?.status,
+            stale: customerBeta ? false : Boolean(latest?.staleReason),
             onQuote,
+            onEdit,
             onReconcile,
             onCompare,
           },
         };
       }),
-    [graph.nodes, graph.projectId, resolvedAssetUrls, runs, selectedNodeId, onQuote, onReconcile, onCompare],
+    [graph.nodes, graph.projectId, resolvedAssetUrls, runs, selectedNodeId, customerBeta, onQuote, onEdit, onReconcile, onCompare],
   );
 
   // Smooth local React Flow node state so dragging tracks pointer smoothly frame-by-frame,
@@ -251,7 +273,9 @@ export const CanvasView: React.FC = () => {
       </div>
 
       <div className="absolute bottom-3 left-3 z-10 px-2.5 py-1 rounded-md bg-[#121715]/90 border border-[#242f2a] text-[12px] text-[#98a8a0] tabular-nums pointer-events-none">
-        内容版本 r{graph.contentRevision} · 排版版本 L{graph.layoutRevision}（拖动不作废报价）
+        {customerBeta
+          ? `内容版本 r${graph.contentRevision} · 排版已自动保存`
+          : `内容版本 r${graph.contentRevision} · 排版版本 L${graph.layoutRevision}（拖动不作废报价）`}
       </div>
 
       <ReactFlow
