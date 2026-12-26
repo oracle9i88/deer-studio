@@ -6,3 +6,7 @@ build/
 .env
 .env.*
 coverage/
+apps/bff/data/
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm

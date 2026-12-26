@@ -544,7 +544,12 @@ export function evaluateBatchQuote(params: {
   // Sum strictly in exact integers before formatting display units
   const totalWeightedMs = items.reduce((sum, item) => sum + item.totalWeightedMs, 0);
   const expiresAt = now + ttlMs;
-  const quoteId = "qt_" + stableDigest({ now, tenantId: params.tenantId, items: items.map((i) => i.inputDigest) });
+  const nonce =
+    typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+      ? crypto.randomUUID().replace(/-/g, "").slice(0, 12)
+      : Math.random().toString(36).slice(2, 12);
+  const quoteId =
+    "qt_" + stableDigest({ now, nonce, tenantId: params.tenantId, items: items.map((i) => i.inputDigest) });
   const quoteToken =
     "qtok_" +
     stableDigest({

@@ -1,0 +1,390 @@
+import { Hono, type MiddlewareHandler } from "hono";
+import { z } from "zod";
+import {
+  inspectApiKeySafely,
+  type CanvasGraph,
+  type ChaosMode,
+} from "@deer-studio/core";
+import { SqliteBffStore } from "./sqliteLedger";
+
+export interface BffServerOptions {
+  /** Allowed browser origins for CORS (NEVER wildcard '*' with credentials). */
+  allowedOrigins?: string[];
+  /** Offline demo Bearer tokens -> tenantId mapping (NEVER logged in plaintext). */
+  tokenTenantMap?: Record<string, string>;
+  /** Enables deterministic `/api/batches/:id/advance` endpoint in offline test mode ONLY. */
+  allowOfflineTestHelpers?: boolean;
+}
+
+const DEFAULT_ORIGINS = [
+  "http://127.0.0.1:4178",
+  "http://localhost:4178",
+  "http://127.0.0.1:5178",
+  "http://localhost:5178",
+];
+
+// Explicit BYOK LLM provider whitelist (matches EngineConfigModal; prevents SSRF!)
+export const WHITELISTED_LLM_PROVIDERS = [
+  { id: "default-deepseek-v4-pro", label: "DeepSeek-V4-Pro（已登记白名单集群）" },
+  { id: "default-deepseek-flash", label: "DeepSeek-V4.1-Flash（已登记白名单集群）" },
+  { id: "default-kimi-k31", label: "Kimi-K3.1-Pro（夜间超长文白名单集群）" },
+] as const;
+
+// Offline M1b synthetic demo credentials ONLY — never real production keys!
+export const OFFLINE_DEMO_TOKENS: Record<string, string> = {
+  "sk-deer-alpha-demo": "tenant_alpha",
+  "sk-deer-beta-demo": "tenant_beta",
+};
+
+const quoteBodySchema = z.object({
+  graph: z.record(z.string(), z.unknown()),
+  nodeIds: z.array(z.string().min(1)).min(1),
+});
+
+const approvalBodySchema = z.object({
+  quoteId: z.string().min(1),
+  executionIntentId: z.string().min(1).max(128).optional(),
+});
+
+const submitBatchBodySchema = z.object({
+  graph: z.record(z.string(), z.unknown()),
+  approvalId: z.string().min(1).optional(),
+  quoteToken: z.string().min(1).optional(),
+  idempotencyKey: z.string().min(4).max(160),
+  executionIntentId: z.string().min(1).max(128).optional(),
+  nodeIds: z.array(z.string().min(1)).min(1),
+  chaosMode: z
+    .enum(["normal", "partial_batch_fail", "enhance_fail_keep_orig", "drop_receipt_after_accept"])
+    .optional(),
+});
+
+const resolveBodySchema = z.object({
+  op: z.literal("batch"),
+  idempotencyKey: z.string().min(4).max(160),
+});
+
+const mergeBodySchema = z.object({
+  projectId: z.string().min(1),
+  clips: z
+    .array(
+      z.object({
+        artifactId: z.string().min(1),
+        trimStartSec: z.number().nonnegative(),
+        trimEndSec: z.number().positive(),
+        transition: z.enum(["cut", "xfade"]).optional(),
+      }),
+    )
+    .min(1),
+  audioArtifactId: z.string().min(1).nullable().optional(),
+});
+
+const providerVerifyBodySchema = z.object({
+  providerId: z.string().min(1),
+  apiKey: z.string().min(1),
+  customBaseUrl: z.string().optional(),
+});
+
+const advanceBodySchema = z
+  .object({
+    chaosModeOverride: z
+      .enum(["normal", "partial_batch_fail", "enhance_fail_keep_orig", "drop_receipt_after_accept"])
+      .optional(),
+  })
+  .optional();
+
+function parseBearerToken(authHeader: string | undefined): string | null {
+  if (!authHeader) return null;
+  const m = /^Bearer\s+([^\s]+)$/i.exec(authHeader.trim());
+  return m ? m[1]! : null;
+}
+
+type BffEnv = { Variables: { tenantId: string } };
+
+/**
+ * Builds the Deer Studio M1b Whitelist BFF Hono app.
+ * Security invariants enforced by construction:
+ * - Zero wildcard reverse proxy (explicit route whitelist only).
+ * - Tenant identity derived EXCLUSIVELY from Authorization Bearer token (never request body).
+ * - Zero credential logging (no Authorization header / apiKey ever printed or stored in DB).
+ * - SSRF guard: BYOK provider verification accepts ONLY declared provider IDs; arbitrary/private URLs rejected.
+ */
+export function createBffApp(store: SqliteBffStore, options: BffServerOptions = {}) {
+  const allowedOrigins = new Set(options.allowedOrigins ?? DEFAULT_ORIGINS);
+  const tokenMap = options.tokenTenantMap ?? OFFLINE_DEMO_TOKENS;
+  const allowOfflineTestHelpers = options.allowOfflineTestHelpers ?? true;
+
+  const app = new Hono<BffEnv>();
+
+  // Strict CORS origin check (no wildcard '*')
+  app.use("/api/*", async (c, next) => {
+    const origin = c.req.header("Origin");
+    if (origin) {
+      if (!allowedOrigins.has(origin)) {
+        return c.json(
+          { ok: false, code: "CORS_ORIGIN_FORBIDDEN", message: "请求来源不在 BFF 允许列表内。" },
+          403,
+        );
+      }
+      c.header("Access-Control-Allow-Origin", origin);
+      c.header("Vary", "Origin");
+      c.header("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
+      c.header("Access-Control-Allow-Headers", "Authorization, Content-Type");
+    }
+    if (c.req.method === "OPTIONS") {
+      return c.body(null, 204);
+    }
+    await next();
+  });
+
+  // Public health & capabilities endpoints (zero secrets)
+  app.get("/api/health", (c) =>
+    c.json({
+      ok: true,
+      service: "deer-studio-bff",
+      mode: "offline-mock",
+      storage: "sqlite-wal",
+      version: "0.1.0-m1b-offline",
+    }),
+  );
+
+  app.get("/api/capabilities", (c) =>
+    c.json({
+      ok: true,
+      capabilities: store.getCapabilities(),
+      allowedLlmProviders: WHITELISTED_LLM_PROVIDERS,
+    }),
+  );
+
+  // Authenticated tenant middleware for all stateful/billing endpoints
+  const requireTenant: MiddlewareHandler<BffEnv> = async (c, next) => {
+    const token = parseBearerToken(c.req.header("Authorization"));
+    const tenantId = token ? tokenMap[token] : undefined;
+    if (!tenantId) {
+      return c.json(
+        { ok: false, code: "UNAUTHORIZED", message: "缺少或无效的访问令牌，请在引擎配置中验证。" },
+        401,
+      );
+    }
+    c.set("tenantId", tenantId);
+    await next();
+  };
+
+  app.use("/api/usage", requireTenant);
+  app.use("/api/ledger", requireTenant);
+  app.use("/api/quote", requireTenant);
+  app.use("/api/approvals", requireTenant);
+  app.use("/api/batches", requireTenant);
+  app.use("/api/batches/*", requireTenant);
+  app.use("/api/jobs/resolve", requireTenant);
+  app.use("/api/merge/jobs", requireTenant);
+  app.use("/api/providers/verify", requireTenant);
+
+  app.get("/api/usage", (c) => {
+    const tenantId = c.get("tenantId");
+    const usage = store.getTenantUsage(tenantId);
+    if (!usage) {
+      return c.json({ ok: false, code: "TENANT_NOT_FOUND", message: "租户不存在。" }, 404);
+    }
+    return c.json({ ok: true, usage });
+  });
+
+  app.get("/api/ledger", (c) => {
+    const tenantId = c.get("tenantId");
+    return c.json({ ok: true, entries: store.getLedger(tenantId) });
+  });
+
+  app.post("/api/quote", async (c) => {
+    const tenantId = c.get("tenantId");
+    const raw = await c.req.json().catch(() => null);
+    const parsed = quoteBodySchema.safeParse(raw);
+    if (!parsed.success) {
+      return c.json(
+        { ok: false, code: "INVALID_REQUEST", message: "询价请求体格式无效。" },
+        400,
+      );
+    }
+    const res = store.createQuote({
+      graph: parsed.data.graph as unknown as CanvasGraph,
+      nodeIds: parsed.data.nodeIds,
+      tenantId,
+    });
+    if (!res.ok) {
+      const httpStatus =
+        res.error.code === "EMPTY_BATCH" || res.error.code === "INVALID_NODE_OP" ? 400 : 422;
+      return c.json({ ok: false, error: res.error }, httpStatus);
+    }
+    return c.json({ ok: true, quote: res.quote });
+  });
+
+  app.post("/api/approvals", async (c) => {
+    const tenantId = c.get("tenantId");
+    const raw = await c.req.json().catch(() => null);
+    const parsed = approvalBodySchema.safeParse(raw);
+    if (!parsed.success) {
+      return c.json(
+        { ok: false, code: "INVALID_REQUEST", message: "审批请求缺少有效的 quoteId。" },
+        400,
+      );
+    }
+    const res = store.approveQuote({
+      quoteId: parsed.data.quoteId,
+      tenantId,
+      executionIntentId: parsed.data.executionIntentId,
+    });
+    if (!res.ok) {
+      return c.json({ ok: false, error: res.error }, res.error.status as 400 | 403 | 410);
+    }
+    return c.json({ ok: true, approval: res.approval });
+  });
+
+  app.post("/api/batches", async (c) => {
+    const tenantId = c.get("tenantId");
+    const raw = await c.req.json().catch(() => null);
+    const parsed = submitBatchBodySchema.safeParse(raw);
+    if (!parsed.success) {
+      return c.json(
+        { ok: false, code: "INVALID_REQUEST", message: "批次提交请求格式无效或缺少幂等键。" },
+        400,
+      );
+    }
+    const res = store.submitBatch({
+      graph: parsed.data.graph as unknown as CanvasGraph,
+      tenantId,
+      approvalId: parsed.data.approvalId,
+      quoteToken: parsed.data.quoteToken,
+      idempotencyKey: parsed.data.idempotencyKey,
+      executionIntentId: parsed.data.executionIntentId,
+      nodeIds: parsed.data.nodeIds,
+      chaosMode: parsed.data.chaosMode as ChaosMode | undefined,
+    });
+    if (!res.ok) {
+      const httpStatus = res.error.code === "RECEIPT_DROPPED_SIMULATED" ? 503 : res.error.status;
+      return c.json({ ok: false, error: res.error }, httpStatus);
+    }
+    return c.json({ ok: true, batch: res.batch }, 201);
+  });
+
+  app.get("/api/batches/:batchId", (c) => {
+    const tenantId = c.get("tenantId");
+    const batchId = c.req.param("batchId");
+    const batch = store.getBatch(tenantId, batchId);
+    if (!batch) {
+      return c.json({ ok: false, code: "BATCH_NOT_FOUND", message: "批次不存在或无权访问。" }, 404);
+    }
+    return c.json({ ok: true, batch });
+  });
+
+  app.post("/api/batches/:batchId/advance", async (c) => {
+    if (!allowOfflineTestHelpers) {
+      return c.json({ ok: false, code: "ROUTE_NOT_WHITELISTED", message: "接口未开放。" }, 404);
+    }
+    const tenantId = c.get("tenantId");
+    const batchId = c.req.param("batchId");
+    const raw = await c.req.json().catch(() => ({}));
+    const parsed = advanceBodySchema.safeParse(raw);
+    const batch = store.advanceBatch({
+      tenantId,
+      batchId,
+      chaosModeOverride: parsed.success ? (parsed.data?.chaosModeOverride as ChaosMode | undefined) : undefined,
+    });
+    if (!batch) {
+      return c.json({ ok: false, code: "BATCH_NOT_FOUND", message: "批次不存在或无权访问。" }, 404);
+    }
+    return c.json({ ok: true, batch });
+  });
+
+  app.post("/api/jobs/resolve", async (c) => {
+    const tenantId = c.get("tenantId");
+    const raw = await c.req.json().catch(() => null);
+    const parsed = resolveBodySchema.safeParse(raw);
+    if (!parsed.success) {
+      return c.json({ ok: false, code: "INVALID_REQUEST", message: "核对请求格式无效。" }, 400);
+    }
+    const res = store.resolveByIdempotency({
+      tenantId,
+      op: parsed.data.op,
+      idempotencyKey: parsed.data.idempotencyKey,
+    });
+    return c.json({ ok: true, ...res });
+  });
+
+  app.post("/api/merge/jobs", async (c) => {
+    const tenantId = c.get("tenantId");
+    const raw = await c.req.json().catch(() => null);
+    const parsed = mergeBodySchema.safeParse(raw);
+    if (!parsed.success) {
+      return c.json({ ok: false, code: "INVALID_REQUEST", message: "合片请求参数无效。" }, 400);
+    }
+    const res = store.createMergeJob(tenantId, parsed.data);
+    if (!res.ok) {
+      return c.json({ ok: false, code: res.code, message: res.message }, res.status);
+    }
+    return c.json({ ok: true, job: res.job }, 201);
+  });
+
+  // Strict BYOK SSRF-safe whitelist provider check (zero arbitrary URL proxy, zero key logging!)
+  app.post("/api/providers/verify", async (c) => {
+    const raw = await c.req.json().catch(() => null);
+    const parsed = providerVerifyBodySchema.safeParse(raw);
+    if (!parsed.success) {
+      return c.json({ ok: false, code: "INVALID_REQUEST", message: "服务商检验参数无效。" }, 400);
+    }
+    if (parsed.data.customBaseUrl) {
+      return c.json(
+        {
+          ok: false,
+          code: "PROVIDER_NOT_WHITELISTED",
+          message: "首版 BYOK 仅支持官方白名单服务商，禁止自定义或内网地址（防 SSRF）。",
+        },
+        403,
+      );
+    }
+    const provider = WHITELISTED_LLM_PROVIDERS.find((p) => p.id === parsed.data.providerId);
+    if (!provider) {
+      return c.json(
+        {
+          ok: false,
+          code: "PROVIDER_NOT_WHITELISTED",
+          message: "所选模型服务商不在 BFF 白名单内。",
+        },
+        403,
+      );
+    }
+    const inspected = inspectApiKeySafely(parsed.data.apiKey);
+    if (!inspected.cleaned || inspected.cleaned.length < 8) {
+      return c.json(
+        {
+          ok: false,
+          code: "KEY_FORMAT_INVALID",
+          maskedPreview: inspected.maskedPreview,
+          confusableHints: inspected.confusableHints,
+          message: "密钥格式无效或长度不足。",
+        },
+        400,
+      );
+    }
+    return c.json({
+      ok: true,
+      mode: "offline-mock",
+      providerId: provider.id,
+      providerLabel: provider.label,
+      maskedPreview: inspected.maskedPreview,
+      confusableHints: inspected.confusableHints,
+      message: "离线白名单校验通过（未发起外网请求，未记录明文密钥）。",
+    });
+  });
+
+  // Explicit reject-all fallback — NEVER proxy unknown routes!
+  app.all("*", (c) =>
+    c.json(
+      {
+        ok: false,
+        code: "ROUTE_NOT_WHITELISTED",
+        message: "请求的接口不在 Deer Studio BFF 显式白名单内。",
+      },
+      404,
+    ),
+  );
+
+  return app;
+}

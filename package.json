@@ -9,8 +9,10 @@
   ],
   "scripts": {
     "dev": "bun run --filter '@deer-studio/web' dev",
+    "dev:bff": "bun run --filter '@deer-studio/bff' dev",
+    "start:bff": "bun run --filter '@deer-studio/bff' start",
     "build": "bun run --filter '@deer-studio/web' build",
-    "typecheck": "bun run --filter '@deer-studio/core' typecheck && bun run --filter '@deer-studio/web' typecheck",
-    "test": "bun test packages/core/test"
+    "typecheck": "bun run --filter '@deer-studio/core' typecheck && bun run --filter '@deer-studio/web' typecheck && bun run --filter '@deer-studio/bff' typecheck",
+    "test": "bun test packages/core/test apps/bff/test"
   }
 }
