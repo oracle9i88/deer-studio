@@ -1,5 +1,12 @@
 import { describe, expect, test } from "bun:test";
-import { BRAND, createDemoClayStoryboard, sha256Hex, validateAndApplyPlanOps } from "@deer-studio/core";
+import {
+  BRAND,
+  createDemoClayStoryboard,
+  exportFullProjectZip,
+  importFullProjectZip,
+  sha256Hex,
+  validateAndApplyPlanOps,
+} from "@deer-studio/core";
 import { resolveAppFlavor } from "../src/lib/appMode";
 import { makeContentAddressedAssetId } from "../src/lib/assetStore";
 import type { StoredRunRow } from "../src/lib/db";
@@ -14,6 +21,12 @@ import {
   buildStoryboardPlaybackPlan,
   samplePlaybackFrameAt,
 } from "../src/lib/storyboardPlayback";
+import {
+  computeDuplicatedClipRange,
+  findInvalidTimelineClips,
+  normalizeClipTrimRange,
+  repairInvalidTimelineClips,
+} from "../src/lib/timelineClips";
 
 describe("Deer Studio Web Invariants (Content-Addressed Assets & Semantic Proposal Undo)", () => {
   test("Two bundles reusing the same artifactId with different image bytes map to distinct immutable content-addressed keys", async () => {
@@ -283,8 +296,8 @@ describe("Deer Studio Web Invariants (Content-Addressed Assets & Semantic Propos
         selectedShotTitle: "视频段 2 · 镜 2→3",
       },
     });
-    expect(payload.version).toBe("0.2.0-beta.1");
-    expect(payload.build).toBe(20001);
+    expect(payload.version).toBe("0.2.0-beta.2");
+    expect(payload.build).toBe(20003);
     expect(payload.appId).toBe("studio.deer.app.beta");
     expect(payload.autoAttachedProjectOrSecrets).toBe(false);
 
@@ -304,9 +317,81 @@ describe("Deer Studio Web Invariants (Content-Addressed Assets & Semantic Propos
       },
       context: { pageLabel: "分镜流", selectedShotTitle: "视频段 2 · 镜 2→3" },
     });
-    expect(shareText).toContain("0.2.0-beta.1 (build 20001)");
+    expect(shareText).toContain("0.2.0-beta.2 (build 20003)");
     expect(shareText).toContain("studio.deer.app.beta");
     expect(shareText).toContain("所在页面：分镜流 / 视频段 2 · 镜 2→3");
     expect(shareText).toContain("未自动附带工程、素材或任何密钥");
+  });
+
+  test("Codex Round-6 beta.2: short-clip duplicate never creates negative trimStartSec, round-trips .deer.zip cleanly, rejects legacy invalid negative trim, and unifies 0.5s xfade duration", async () => {
+    // 1. Short & regular duplicate ranges (0.5s, 1.0s, 4.0s, non-zero in-points)
+    const rHalf = computeDuplicatedClipRange({ trimStartSec: 0, trimEndSec: 0.5 });
+    expect(rHalf).toEqual({ trimStartSec: 0, trimEndSec: 0.5 });
+    // Repeating duplicate on the duplicated 0.5s clip stays valid!
+    expect(computeDuplicatedClipRange(rHalf)).toEqual({ trimStartSec: 0, trimEndSec: 0.5 });
+
+    const rOne = computeDuplicatedClipRange({ trimStartSec: 0, trimEndSec: 1.0 });
+    expect(rOne).toEqual({ trimStartSec: 0, trimEndSec: 1.0 });
+
+    const rFour = computeDuplicatedClipRange({ trimStartSec: 0, trimEndSec: 4.0 });
+    expect(rFour).toEqual({ trimStartSec: 1.0, trimEndSec: 4.0 });
+
+    const rNonZeroLong = computeDuplicatedClipRange({ trimStartSec: 1.5, trimEndSec: 4.0 });
+    expect(rNonZeroLong).toEqual({ trimStartSec: 2.5, trimEndSec: 4.0 });
+
+    const rNonZeroShort = computeDuplicatedClipRange({ trimStartSec: 2.0, trimEndSec: 2.5 });
+    expect(rNonZeroShort).toEqual({ trimStartSec: 2.0, trimEndSec: 2.5 });
+
+    // Normalization clamps negative/inverted/NaN inputs safely
+    expect(normalizeClipTrimRange(-2, 0.5)).toEqual({ trimStartSec: 0, trimEndSec: 0.5 });
+    expect(normalizeClipTrimRange(4, 3)).toEqual({ trimStartSec: 4, trimEndSec: 4.5 });
+
+    // 2. Full portable .deer.zip round-trip after duplicating a 0.5s clip -> imports cleanly with 4 clips!
+    const g = createDemoClayStoryboard(1_700_000_000_000, "r6half");
+    g.timeline.clips[0]!.trimStartSec = 0;
+    g.timeline.clips[0]!.trimEndSec = 0.5;
+
+    // Unified playback duration for 0.5s (xfade 0.5s clamped to 0.225s) + 5s (xfade 0.5s) + 5s = 9.775s -> 9.8s
+    const planHalf = buildStoryboardPlaybackPlan(g);
+    expect(planHalf.totalDurationSec.toFixed(1)).toBe("9.8");
+
+    const dupRange = computeDuplicatedClipRange(g.timeline.clips[0]!);
+    g.timeline.clips.push({
+      ...structuredClone(g.timeline.clips[0]!),
+      clipId: "clip_dup_half_sec",
+      label: "镜 1→2（复用裁段）",
+      trimStartSec: dupRange.trimStartSec,
+      trimEndSec: dupRange.trimEndSec,
+      order: 3,
+      transitionAfter: { type: "cut", durationSec: 0 },
+    });
+    expect(findInvalidTimelineClips(g.timeline.clips)).toHaveLength(0);
+
+    const zipBytes = await exportFullProjectZip({ graph: g, assetPayloads: [] });
+    const imported = await importFullProjectZip(zipBytes);
+    expect(imported.ok).toBe(true);
+    if (imported.ok) {
+      expect(imported.data.graph.timeline.clips).toHaveLength(4);
+      expect(imported.data.graph.timeline.clips[3]!.trimStartSec).toBe(0);
+      expect(imported.data.graph.timeline.clips[3]!.trimEndSec).toBe(0.5);
+    }
+
+    // 3. Legacy negative-inpoint bundle MUST STILL be strictly rejected by importFullProjectZip
+    //    (NEVER weaken import validation!) AND detected + explicitly repairable pre-export!
+    const gBroken = structuredClone(g);
+    gBroken.timeline.clips[3]!.trimStartSec = -0.5;
+    const issues = findInvalidTimelineClips(gBroken.timeline.clips);
+    expect(issues).toHaveLength(1);
+    expect(issues[0]!.clipIndex).toBe(4);
+    expect(issues[0]!.reason).toContain("-0.5");
+
+    const brokenZip = await exportFullProjectZip({ graph: gBroken, assetPayloads: [] });
+    const rejected = await importFullProjectZip(brokenZip);
+    expect(rejected.ok).toBe(false);
+
+    const repairedClips = repairInvalidTimelineClips(gBroken.timeline.clips);
+    expect(findInvalidTimelineClips(repairedClips)).toHaveLength(0);
+    expect(repairedClips[3]!.trimStartSec).toBe(0);
+    expect(repairedClips[3]!.trimEndSec).toBe(0.5);
   });
 });

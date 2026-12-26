@@ -1,13 +1,13 @@
 # Deer Studio（从分镜到成片）
 
-> **当前里程碑**：`M2 Android 客户试用版（0.2.0-beta.1）` + `M1b 离线全链路联调版（Web ⇄ 本地 SQLite WAL 白名单 BFF）`（零生产集群改动、零真实计费请求、100% 独立洁净室仓库）。  
+> **当前里程碑**：`M2 Android 客户试用版（0.2.0-beta.2 / build 20003）` + `M1b 离线全链路联调版（Web ⇄ 本地 SQLite WAL 白名单 BFF）`（零生产集群改动、零真实计费请求、100% 独立洁净室仓库）。  
 > 显示名暂定 **Deer Studio**（中文备选：**镜次**），Android 内测固定包名 `studio.deer.app.beta`（`androidScheme: "https"`, `hostname: "localhost"` 永久固定，确保覆盖安装升级不丢本地工程与反馈草稿）。
 
 ## M2 Android 客户试用版特性（`VITE_DEER_APP_FLAVOR=customer-beta`）
 
 - **客户版与开发版严格分离**：Android 客户包默认以离线样片模式启动，零 `127.0.0.1` / `/api/health` 探测，飞行模式开箱即用；首屏常显「样片体验 · 不扣费」，彻底隐藏虚拟余额、租户切换、密钥输入、故障注入、账本及调试演练菜单；开发版 Web（`dev-offline`）继续保留完整 BFF / 账本测试能力。
 - **改镜头即见效的本地分镜预览播放器**：[StoryboardPlayerModal.tsx](apps/web/src/components/StoryboardPlayerModal.tsx) 与 [storyboardPlayback.ts](apps/web/src/lib/storyboardPlayback.ts) 按时间线实际 `trimStartSec / trimEndSec` 与叠化转场（`xfade`）顺序播放样图，并实时叠加用户编辑后的分镜描述字幕（明确告知改文字仅更新描述与剪辑参数，样片画面保持示例，不扣费）。
-- **真·落盘与可分享的客户意见反馈**：[FeedbackModal.tsx](apps/web/src/components/FeedbackModal.tsx) 实时持久化草稿与历史记录到 IndexedDB，预览文本包含准确安装包版本（`0.2.0-beta.1 / build 20001`）、包名、当前页面与用户描述（严禁自动附带工程、素材或密钥）；支持本机保存、剪贴板复制与 Android 原生系统分享，分享取消或无目标应用时保留草稿，绝不误报已送达。
+- **真·落盘与可分享的客户意见反馈**：[FeedbackModal.tsx](apps/web/src/components/FeedbackModal.tsx) 实时持久化草稿与历史记录到 IndexedDB，预览文本包含准确安装包版本（`0.2.0-beta.2 / build 20003`）、包名、当前页面与用户描述（严禁自动附带工程、素材或密钥）；支持本机保存、剪贴板复制与 Android 原生系统分享，分享取消或无目标应用时保留草稿，绝不误报已送达。
 - **Android 原生体验与可续编工程包**：集成 Capacitor 9（`@capacitor/app / clipboard / filesystem / share / status-bar`），支持深色状态栏（`overlaysWebView: false`）、`adjustResize` 键盘防遮挡、返回键分层退出（弹窗 → 参数抽屉 → 分镜页 → 双击退出）以及 `.deer.zip` / `.deer.json` 原生文件分享与导入（明确区分保存工程包与未来成片视频导出）。
 
 完整打包、固定签名与覆盖升级指引见 [docs/ANDROID_BETA_RELEASE.md](docs/ANDROID_BETA_RELEASE.md)。

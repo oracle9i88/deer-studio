@@ -26,9 +26,11 @@ import {
   Scissors,
   Square,
   Trash2,
+  Undo2,
 } from "lucide-react";
 import { isCustomerBetaMode } from "@/lib/appMode";
 import { deriveNodeEnhanceStatus } from "@/lib/enhanceStatus";
+import { buildStoryboardPlaybackPlan } from "@/lib/storyboardPlayback";
 import { useStudioStore } from "@/store/useStudioStore";
 
 export const StoryboardView: React.FC = () => {
@@ -51,6 +53,8 @@ export const StoryboardView: React.FC = () => {
     duplicateTimelineClip,
     updateTimelineClip,
     removeTimelineClip,
+    undoRemoveTimelineClip,
+    lastRemovedTimelineClip,
     setAudioTrack,
     addQuickNode,
   } = useStudioStore();
@@ -75,14 +79,12 @@ export const StoryboardView: React.FC = () => {
     videoNodes.some((v) => v.id === id),
   );
 
-  const totalTimelineSec = graph.timeline.clips.reduce((acc, clip, idx) => {
-    const dur = Math.max(0, clip.trimEndSec - clip.trimStartSec);
-    const overlap =
-      idx < graph.timeline.clips.length - 1 && clip.transitionAfter.type === "xfade"
-        ? clip.transitionAfter.durationSec
-        : 0;
-    return acc + dur - overlap;
-  }, 0);
+  // Codex Round-6: Single source of truth for timeline duration shared with StoryboardPlayerModal!
+  const playbackPlan = buildStoryboardPlaybackPlan(graph, resolvedAssetUrls);
+  const totalTimelineSec = playbackPlan.totalDurationSec;
+  const canUndoRemovedClip =
+    lastRemovedTimelineClip !== null && lastRemovedTimelineClip.projectId === graph.projectId;
+  const videoNodeMap = new Map(videoNodes.map((v) => [v.id, v]));
 
   return (
     <div className="h-full overflow-y-auto px-3.5 md:px-6 py-4 md:py-5 space-y-6 md:space-y-8 max-w-[1160px] mx-auto pb-28 md:pb-10">
@@ -288,42 +290,56 @@ export const StoryboardView: React.FC = () => {
                       )}
                     </div>
 
-                    <div className="flex items-center justify-between gap-2 pt-2.5 border-t border-[#242f2a]">
-                      {customerBeta ? (
+                    <div className="flex flex-wrap items-center justify-between gap-2 pt-2.5 border-t border-[#242f2a]">
+                      <div className="flex items-center gap-3">
+                        {customerBeta ? (
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              openNodeEditor(node.id);
+                            }}
+                            className="flex items-center gap-1 text-[13px] font-semibold text-[#df9e42] hover:underline cursor-pointer"
+                          >
+                            <Edit3 className="w-3.5 h-3.5" />
+                            <span>编辑描述与参数</span>
+                          </button>
+                        ) : isPendingRun ? (
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              void reconcilePendingRuns(true);
+                            }}
+                            className="text-[13px] font-semibold text-[#df9e42] hover:underline cursor-pointer"
+                          >
+                            {run?.status === "unknown" ? "待核对 · 找回原单" : "执行中 · 核对状态"}
+                          </button>
+                        ) : (
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              void requestQuoteForNodes([node.id], Boolean(run));
+                            }}
+                            className="text-[13px] font-semibold text-[#df9e42] hover:underline cursor-pointer"
+                          >
+                            {run ? "再生成询价" : "询价执行"}
+                          </button>
+                        )}
                         <button
                           type="button"
                           onClick={(e) => {
                             e.stopPropagation();
-                            openNodeEditor(node.id);
+                            syncVideoNodesToTimeline([node.id], "append");
                           }}
-                          className="flex items-center gap-1 text-[13px] font-semibold text-[#df9e42] hover:underline cursor-pointer"
+                          className="flex items-center gap-0.5 text-[12px] text-[#98a8a0] hover:text-[#f1f4f2] cursor-pointer"
+                          title="将此镜头追加到下方时间线"
                         >
-                          <Edit3 className="w-3.5 h-3.5" />
-                          <span>编辑描述与参数</span>
+                          <Plus className="w-3.5 h-3.5 text-[#df9e42]" />
+                          <span>加入时间线</span>
                         </button>
-                      ) : isPendingRun ? (
-                        <button
-                          type="button"
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            void reconcilePendingRuns(true);
-                          }}
-                          className="text-[13px] font-semibold text-[#df9e42] hover:underline cursor-pointer"
-                        >
-                          {run?.status === "unknown" ? "待核对 · 找回原单" : "执行中 · 核对状态"}
-                        </button>
-                      ) : (
-                        <button
-                          type="button"
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            void requestQuoteForNodes([node.id], Boolean(run));
-                          }}
-                          className="text-[13px] font-semibold text-[#df9e42] hover:underline cursor-pointer"
-                        >
-                          {run ? "再生成询价" : "询价执行"}
-                        </button>
-                      )}
+                      </div>
                       {(canCompare || enhanceFailed) && (
                         <button
                           type="button"
@@ -672,11 +688,21 @@ export const StoryboardView: React.FC = () => {
           <h2 className="text-[16px] font-semibold text-[#f1f4f2]">
             {customerBeta ? "时间线剪辑与本地样片预览" : "时间线合片与 SeedVR2-7B-Sharp 母带精修"}
           </h2>
-          <div className="flex items-center gap-2.5">
+          <div className="flex flex-wrap items-center gap-2">
             <span className="text-[13px] text-[#98a8a0] tabular-nums">
-              {graph.timeline.clips.length} 段 · 输出 {totalTimelineSec.toFixed(1)}s（
+              {graph.timeline.clips.length} 段 · 预览输出 {totalTimelineSec.toFixed(1)}s（
               {Math.round(totalTimelineSec * 24)} 帧 @ 24fps）
             </span>
+            {canUndoRemovedClip && lastRemovedTimelineClip && (
+              <button
+                type="button"
+                onClick={undoRemoveTimelineClip}
+                className="flex items-center gap-1 px-2.5 py-1 rounded-md bg-[#261d10] border border-[#df9e42]/60 text-[#f6c478] text-[12px] font-medium hover:bg-[#332714] cursor-pointer"
+              >
+                <Undo2 className="w-3 h-3" />
+                <span>撤销删除</span>
+              </button>
+            )}
             {graph.timeline.clips.length > 0 && (
               <button
                 type="button"
@@ -692,138 +718,203 @@ export const StoryboardView: React.FC = () => {
 
         <div className="rounded-lg bg-[#121715] border border-[#242f2a] p-4 space-y-4">
           {graph.timeline.clips.length === 0 ? (
-            <p className="text-[13px] text-[#98a8a0]">
-              当前时间线为空。请在上方添加视频镜头并点击「追加到时间线」。
-            </p>
+            <div className="space-y-3 py-1">
+              <p className="text-[13px] text-[#98a8a0]">
+                当前时间线为空。您可以一键恢复已有镜头，或点击上方任意视频卡片的「+ 加入时间线」。
+              </p>
+              <div className="flex flex-wrap items-center gap-2">
+                {videoNodes.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      syncVideoNodesToTimeline(
+                        videoNodes.map((n) => n.id),
+                        "replace",
+                      )
+                    }
+                    className="flex items-center gap-1.5 px-3.5 py-1.5 rounded-md bg-[#df9e42] text-[#0b0e0d] text-[13px] font-semibold hover:bg-[#eab05c] cursor-pointer"
+                  >
+                    <Plus className="w-3.5 h-3.5" />
+                    <span>一键恢复全部镜头到时间线（{videoNodes.length} 段）</span>
+                  </button>
+                )}
+                {canUndoRemovedClip && (
+                  <button
+                    type="button"
+                    onClick={undoRemoveTimelineClip}
+                    className="flex items-center gap-1.5 px-3 py-1.5 rounded-md bg-[#19201d] border border-[#34433c] text-[#f1f4f2] text-[13px] font-medium cursor-pointer"
+                  >
+                    <Undo2 className="w-3.5 h-3.5 text-[#df9e42]" />
+                    <span>撤销上次删除</span>
+                  </button>
+                )}
+              </div>
+            </div>
           ) : (
             <div className="space-y-2">
-              {graph.timeline.clips.map((clip, idx) => (
-                <div
-                  key={clip.clipId}
-                  className="flex flex-wrap items-center justify-between gap-3 py-2.5 px-3 rounded-md bg-[#0e1210] border border-[#242f2a]"
-                >
-                  <div className="flex items-center gap-2.5 min-w-0">
-                    <span className="text-[13px] text-[#98a8a0] tabular-nums w-5">{idx + 1}</span>
-                    <div className="min-w-0">
-                      <div className="text-[14px] font-medium text-[#f1f4f2] truncate">
-                        {clip.label}
-                      </div>
-                      <div className="flex flex-wrap items-center gap-2 mt-1 text-[12px] text-[#98a8a0] tabular-nums">
-                        <label className="inline-flex items-center gap-1">
-                          <span>入点</span>
-                          <input
-                            type="number"
-                            step={0.5}
-                            min={0}
-                            max={Math.max(0, clip.trimEndSec - 0.5)}
-                            value={clip.trimStartSec}
-                            onChange={(e) =>
-                              updateTimelineClip(clip.clipId, {
-                                trimStartSec: Math.max(0, Number(e.target.value)),
-                              })
-                            }
-                            className="w-14 rounded bg-[#161d1a] border border-[#242f2a] px-1.5 py-0.5 text-[#f1f4f2]"
-                          />
-                        </label>
-                        <label className="inline-flex items-center gap-1">
-                          <span>出点</span>
-                          <button
-                            type="button"
-                            aria-label="缩短 0.5 秒"
-                            onClick={() =>
-                              updateTimelineClip(clip.clipId, {
-                                trimEndSec: Number(
-                                  Math.max(clip.trimStartSec + 0.5, clip.trimEndSec - 0.5).toFixed(1),
-                                ),
-                              })
-                            }
-                            className="p-1 rounded bg-[#161d1a] border border-[#242f2a] text-[#c5d0ca] hover:text-[#f1f4f2] cursor-pointer"
-                          >
-                            <Minus className="w-3 h-3" />
-                          </button>
-                          <input
-                            type="number"
-                            step={0.5}
-                            min={clip.trimStartSec + 0.5}
-                            max={30}
-                            value={clip.trimEndSec}
-                            onChange={(e) =>
-                              updateTimelineClip(clip.clipId, {
-                                trimEndSec: Math.max(clip.trimStartSec + 0.5, Number(e.target.value)),
-                              })
-                            }
-                            className="w-14 rounded bg-[#161d1a] border border-[#242f2a] px-1.5 py-0.5 text-[#f1f4f2]"
-                          />
-                          <button
-                            type="button"
-                            aria-label="延长 0.5 秒"
-                            onClick={() =>
-                              updateTimelineClip(clip.clipId, {
-                                trimEndSec: Number(Math.min(30, clip.trimEndSec + 0.5).toFixed(1)),
-                              })
-                            }
-                            className="p-1 rounded bg-[#161d1a] border border-[#242f2a] text-[#c5d0ca] hover:text-[#f1f4f2] cursor-pointer"
-                          >
-                            <Plus className="w-3 h-3" />
-                          </button>
-                        </label>
-                        <select
-                          aria-label="采用产物版本"
-                          value={clip.artifactVariant}
-                          onChange={(e) =>
-                            updateTimelineClip(clip.clipId, {
-                              artifactVariant: e.target.value === "enhanced" ? "enhanced" : "orig",
-                            })
-                          }
-                          className="rounded bg-[#161d1a] border border-[#242f2a] px-1.5 py-0.5 text-[#f1f4f2]"
-                        >
-                          <option value="orig">原片</option>
-                          <option value="enhanced">精修版</option>
-                        </select>
-                        {idx < graph.timeline.clips.length - 1 && (
+              {graph.timeline.clips.map((clip, idx) => {
+                const srcNode = videoNodeMap.get(clip.sourceNodeId);
+                const srcSec = srcNode ? (srcNode.config as VideoNodeConfig).seconds : undefined;
+                const usedSec = Math.max(0, Number((clip.trimEndSec - clip.trimStartSec).toFixed(1)));
+                const segInfo = playbackPlan.segments[idx];
+                const effectiveXfade = segInfo?.transitionDurationSec ?? 0;
+                const xfadeClamped =
+                  idx < graph.timeline.clips.length - 1 &&
+                  clip.transitionAfter.type === "xfade" &&
+                  effectiveXfade < clip.transitionAfter.durationSec;
+
+                return (
+                  <div
+                    key={clip.clipId}
+                    className="flex flex-wrap items-center justify-between gap-3 py-2.5 px-3 rounded-md bg-[#0e1210] border border-[#242f2a]"
+                  >
+                    <div className="flex items-center gap-2.5 min-w-0">
+                      <span className="text-[13px] text-[#98a8a0] tabular-nums w-5">{idx + 1}</span>
+                      <div className="min-w-0">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="text-[14px] font-medium text-[#f1f4f2] truncate">
+                            {clip.label}
+                          </span>
+                          <span className="text-[11px] text-[#98a8a0] tabular-nums">
+                            {srcSec !== undefined ? `素材时长 ${srcSec}s · ` : ""}本次使用 {usedSec.toFixed(1)}s
+                          </span>
+                          {srcSec !== undefined && clip.trimStartSec === 0 && srcSec !== clip.trimEndSec && (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                updateTimelineClip(clip.clipId, {
+                                  trimStartSec: 0,
+                                  trimEndSec: srcSec,
+                                })
+                              }
+                              className="text-[11px] text-[#df9e42] hover:underline cursor-pointer"
+                            >
+                              对齐至 {srcSec}s
+                            </button>
+                          )}
+                        </div>
+                        <div className="flex flex-wrap items-center gap-2 mt-1 text-[12px] text-[#98a8a0] tabular-nums">
+                          <label className="inline-flex items-center gap-1">
+                            <span>入点</span>
+                            <input
+                              type="number"
+                              step={0.5}
+                              min={0}
+                              max={Math.max(0, clip.trimEndSec - 0.5)}
+                              value={clip.trimStartSec}
+                              onChange={(e) =>
+                                updateTimelineClip(clip.clipId, {
+                                  trimStartSec: Math.max(0, Number(e.target.value)),
+                                })
+                              }
+                              className="w-14 rounded bg-[#161d1a] border border-[#242f2a] px-1.5 py-0.5 text-[#f1f4f2]"
+                            />
+                          </label>
+                          <label className="inline-flex items-center gap-1">
+                            <span>出点</span>
+                            <button
+                              type="button"
+                              aria-label="缩短 0.5 秒"
+                              onClick={() =>
+                                updateTimelineClip(clip.clipId, {
+                                  trimEndSec: Number(
+                                    Math.max(clip.trimStartSec + 0.5, clip.trimEndSec - 0.5).toFixed(1),
+                                  ),
+                                })
+                              }
+                              className="p-1 rounded bg-[#161d1a] border border-[#242f2a] text-[#c5d0ca] hover:text-[#f1f4f2] cursor-pointer"
+                            >
+                              <Minus className="w-3 h-3" />
+                            </button>
+                            <input
+                              type="number"
+                              step={0.5}
+                              min={clip.trimStartSec + 0.5}
+                              max={30}
+                              value={clip.trimEndSec}
+                              onChange={(e) =>
+                                updateTimelineClip(clip.clipId, {
+                                  trimEndSec: Math.max(clip.trimStartSec + 0.5, Number(e.target.value)),
+                                })
+                              }
+                              className="w-14 rounded bg-[#161d1a] border border-[#242f2a] px-1.5 py-0.5 text-[#f1f4f2]"
+                            />
+                            <button
+                              type="button"
+                              aria-label="延长 0.5 秒"
+                              onClick={() =>
+                                updateTimelineClip(clip.clipId, {
+                                  trimEndSec: Number(Math.min(30, clip.trimEndSec + 0.5).toFixed(1)),
+                                })
+                              }
+                              className="p-1 rounded bg-[#161d1a] border border-[#242f2a] text-[#c5d0ca] hover:text-[#f1f4f2] cursor-pointer"
+                            >
+                              <Plus className="w-3 h-3" />
+                            </button>
+                          </label>
                           <select
-                            aria-label="转场方式"
-                            value={`${clip.transitionAfter.type}:${clip.transitionAfter.durationSec}`}
-                            onChange={(e) => {
-                              const [t, d] = e.target.value.split(":");
+                            aria-label="采用产物版本"
+                            value={clip.artifactVariant}
+                            onChange={(e) =>
                               updateTimelineClip(clip.clipId, {
-                                transitionAfter: {
-                                  type: t === "xfade" ? "xfade" : "cut",
-                                  durationSec: Number(d ?? 0),
-                                },
-                              });
-                            }}
+                                artifactVariant: e.target.value === "enhanced" ? "enhanced" : "orig",
+                              })
+                            }
                             className="rounded bg-[#161d1a] border border-[#242f2a] px-1.5 py-0.5 text-[#f1f4f2]"
                           >
-                            <option value="xfade:0.5">叠化 0.5s</option>
-                            <option value="xfade:1">叠化 1.0s</option>
-                            <option value="cut:0">硬切 0s</option>
+                            <option value="orig">原片</option>
+                            <option value="enhanced">精修版</option>
                           </select>
-                        )}
+                          {idx < graph.timeline.clips.length - 1 && (
+                            <select
+                              aria-label="转场方式"
+                              value={`${clip.transitionAfter.type}:${clip.transitionAfter.durationSec}`}
+                              onChange={(e) => {
+                                const [t, d] = e.target.value.split(":");
+                                updateTimelineClip(clip.clipId, {
+                                  transitionAfter: {
+                                    type: t === "xfade" ? "xfade" : "cut",
+                                    durationSec: Number(d ?? 0),
+                                  },
+                                });
+                              }}
+                              className="rounded bg-[#161d1a] border border-[#242f2a] px-1.5 py-0.5 text-[#f1f4f2]"
+                            >
+                              <option value="xfade:0.5">叠化 0.5s</option>
+                              <option value="xfade:1">叠化 1.0s</option>
+                              <option value="cut:0">硬切 0s</option>
+                            </select>
+                          )}
+                          {xfadeClamped && (
+                            <span className="text-[11px] text-[#df9e42]">
+                              短片段叠化自动限至 {effectiveXfade.toFixed(2)}s
+                            </span>
+                          )}
+                        </div>
                       </div>
                     </div>
+                    <div className="flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => duplicateTimelineClip(clip.clipId)}
+                        title="同素材二次入剪并独立裁切"
+                        className="flex items-center gap-1 px-2 py-1 rounded text-[13px] text-[#98a8a0] hover:text-[#f1f4f2] hover:bg-[#19201d] cursor-pointer"
+                      >
+                        <Copy className="w-3.5 h-3.5" />
+                        <span>复用裁段</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => removeTimelineClip(clip.clipId)}
+                        aria-label="移出时间线"
+                        className="p-1 rounded text-[#98a8a0] hover:text-[#d15b4b] cursor-pointer"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
                   </div>
-                  <div className="flex items-center gap-1.5">
-                    <button
-                      type="button"
-                      onClick={() => duplicateTimelineClip(clip.clipId)}
-                      title="同素材二次入剪并独立裁切"
-                      className="flex items-center gap-1 px-2 py-1 rounded text-[13px] text-[#98a8a0] hover:text-[#f1f4f2] hover:bg-[#19201d] cursor-pointer"
-                    >
-                      <Copy className="w-3.5 h-3.5" />
-                      <span>复用裁段</span>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => removeTimelineClip(clip.clipId)}
-                      aria-label="移出时间线"
-                      className="p-1 rounded text-[#98a8a0] hover:text-[#d15b4b] cursor-pointer"
-                    >
-                      <Trash2 className="w-3.5 h-3.5" />
-                    </button>
-                  </div>
-                </div>
-              ))}
+                );
+              })}
             </div>
           )}
 

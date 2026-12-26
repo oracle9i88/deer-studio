@@ -3,6 +3,7 @@ import type { EnhanceMode, MasterNodeConfig } from "@deer-studio/core";
 import { Archive, Columns2, MessageSquare, Play, Scissors } from "lucide-react";
 import { isCustomerBetaMode } from "@/lib/appMode";
 import { deriveNodeEnhanceStatus } from "@/lib/enhanceStatus";
+import { buildStoryboardPlaybackPlan } from "@/lib/storyboardPlayback";
 import { useStudioStore } from "@/store/useStudioStore";
 import { DirectorSidebar } from "./DirectorSidebar";
 
@@ -14,7 +15,7 @@ import { DirectorSidebar } from "./DirectorSidebar";
  * - In Dev/QA mode ("精修与账单"): uses shared `deriveNodeEnhanceStatus` matching `ABComparatorModal`.
  */
 export const MobileMasterView: React.FC = () => {
-  const { graph, runs, updateNodeConfig, requestQuoteForNodes, openABCompare, setOpenModal } =
+  const { graph, resolvedAssetUrls, runs, updateNodeConfig, requestQuoteForNodes, openABCompare, setOpenModal } =
     useStudioStore();
   const customerBeta = isCustomerBetaMode();
   const [subTab, setSubTab] = useState<"enhance" | "ledger">("enhance");
@@ -23,14 +24,8 @@ export const MobileMasterView: React.FC = () => {
   const masterCfg = master ? (master.config as MasterNodeConfig) : null;
   const videoNodes = graph.nodes.filter((n) => n.kind === "video");
 
-  const totalSec = graph.timeline.clips.reduce((acc, clip, idx) => {
-    const dur = Math.max(0, clip.trimEndSec - clip.trimStartSec);
-    const overlap =
-      idx < graph.timeline.clips.length - 1 && clip.transitionAfter.type === "xfade"
-        ? clip.transitionAfter.durationSec
-        : 0;
-    return acc + dur - overlap;
-  }, 0);
+  // Shared single source of truth with StoryboardView & StoryboardPlayerModal
+  const totalSec = buildStoryboardPlaybackPlan(graph, resolvedAssetUrls).totalDurationSec;
 
   return (
     <div className="h-full w-full flex flex-col bg-[#0b0e0d]">

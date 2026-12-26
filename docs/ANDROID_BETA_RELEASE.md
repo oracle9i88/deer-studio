@@ -6,7 +6,7 @@
 | --- | --- | --- |
 | `applicationId` | `studio.deer.app.beta` | 内测专用固定包名，保证后续覆盖安装不丢本地数据 |
 | `androidScheme` / `hostname` | `https` / `localhost` | Capacitor WebView IndexedDB 源地址，严禁修改 |
-| 初始版本 | `0.2.0-beta.1`（`versionCode = 20001`） | 后续版本递增 `versionCode`（如 `20002`）即可无缝覆盖更新 |
+| 当前版本 | `0.2.0-beta.2`（`versionCode = 20003`，跳过演练用 `20002`） | 后续版本继续递增 `versionCode` 即可无缝覆盖更新 |
 | `minSdkVersion` / `targetSdkVersion` | `26` (Android 8.0) / `37` | 覆盖主流客户 Android 机型 |
 | 签名证书 | RSA-4096 PKCS12（V2 + V3） | 证书保存在仓库外受保护目录，**严禁提交进 Git** |
 

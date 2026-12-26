@@ -202,24 +202,67 @@ function uint8ArrayToBase64(bytes: Uint8Array): string {
   return btoa(binary);
 }
 
+function base64ToUint8Array(base64: string): Uint8Array {
+  const binary = atob(base64);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  return bytes;
+}
+
+export interface SavedLocalExportEntry {
+  filename: string;
+  sizeBytes?: number;
+  mtime?: number;
+}
+
+export interface ExportFileResult {
+  ok: boolean;
+  method: "native-share-invoked" | "native-local-only" | "web-download";
+  filename: string;
+  cacheWritten: boolean;
+  localBackupSaved: boolean;
+  localBackupPath?: string;
+  localBackupError?: string;
+  shareInvoked: boolean;
+  shareCancelled: boolean;
+  shareError?: string;
+  error?: string;
+}
+
 export async function exportFileReliable(params: {
   filename: string;
   bytes: Uint8Array;
   mimeType: string;
   shareTitle: string;
   shareText: string;
-}): Promise<{
-  ok: boolean;
-  method: "native-share" | "native-saved" | "web-download";
-  cancelled?: boolean;
-  savedPath?: string;
-  error?: string;
-}> {
+}): Promise<ExportFileResult> {
   if (Capacitor.isNativePlatform()) {
     const safeName = params.filename.replace(/[^a-zA-Z0-9._-]/g, "_");
     const base64Data = uint8ArrayToBase64(params.bytes);
     const cacheRelPath = `deer-exports/${safeName}`;
+    const dataRelPath = `DeerStudio/${safeName}`;
 
+    let cacheWritten = false;
+    let localBackupSaved = false;
+    let localBackupError: string | undefined;
+
+    // 1. Write durable app-private backup first and report its actual outcome honestly!
+    try {
+      await Filesystem.writeFile({
+        path: dataRelPath,
+        data: base64Data,
+        directory: Directory.Data,
+        recursive: true,
+      });
+      localBackupSaved = true;
+    } catch (e) {
+      localBackupError = e instanceof Error ? e.message : "应用内持久目录写入失败";
+    }
+
+    // 2. Write cache file for Android FileProvider share
+    let shareUri: string | null = null;
     try {
       await Filesystem.writeFile({
         path: cacheRelPath,
@@ -227,53 +270,89 @@ export async function exportFileReliable(params: {
         directory: Directory.Cache,
         recursive: true,
       });
-
-      // Also keep a persistent copy inside app-private Documents/DeerStudio so user never loses exports
-      try {
-        await Filesystem.writeFile({
-          path: `DeerStudio/${safeName}`,
-          data: base64Data,
-          directory: Directory.Data,
-          recursive: true,
-        });
-      } catch {
-        // non-fatal
-      }
-
-      const { uri } = await Filesystem.getUri({
+      cacheWritten = true;
+      const res = await Filesystem.getUri({
         path: cacheRelPath,
         directory: Directory.Cache,
       });
-
-      try {
-        await Share.share({
-          title: params.shareTitle,
-          text: params.shareText,
-          files: [uri],
-          dialogTitle: params.shareTitle,
-        });
-        return { ok: true, method: "native-share", savedPath: safeName };
-      } catch (shareErr) {
-        if (isCancellationError(shareErr)) {
-          return {
-            ok: true,
-            method: "native-saved",
-            cancelled: true,
-            savedPath: safeName,
-          };
-        }
+      shareUri = res.uri;
+    } catch (e) {
+      if (!localBackupSaved) {
         return {
-          ok: true,
-          method: "native-saved",
-          savedPath: safeName,
-          error: shareErr instanceof Error ? shareErr.message : "系统分享未完成",
+          ok: false,
+          method: "native-local-only",
+          filename: safeName,
+          cacheWritten: false,
+          localBackupSaved: false,
+          localBackupError,
+          shareInvoked: false,
+          shareCancelled: false,
+          error: e instanceof Error ? e.message : "写入本机导出缓存失败",
         };
       }
-    } catch (fsErr) {
+      // Fall back to sharing from Directory.Data directly (supported by file_paths.xml <files-path>)
+      try {
+        const res = await Filesystem.getUri({
+          path: dataRelPath,
+          directory: Directory.Data,
+        });
+        shareUri = res.uri;
+      } catch {
+        shareUri = null;
+      }
+    }
+
+    if (!shareUri) {
       return {
-        ok: false,
-        method: "native-saved",
-        error: fsErr instanceof Error ? fsErr.message : "写入本机缓存目录失败",
+        ok: localBackupSaved,
+        method: "native-local-only",
+        filename: safeName,
+        cacheWritten,
+        localBackupSaved,
+        localBackupPath: localBackupSaved ? dataRelPath : undefined,
+        localBackupError,
+        shareInvoked: false,
+        shareCancelled: false,
+        shareError: "无法获取系统分享文件 URI",
+      };
+    }
+
+    try {
+      await Share.share({
+        title: params.shareTitle,
+        text: params.shareText,
+        files: [shareUri],
+        dialogTitle: params.shareTitle,
+      });
+      // Honest Android semantics: OS Share sheet returned; external app delivery cannot be proven by OS return value
+      return {
+        ok: true,
+        method: "native-share-invoked",
+        filename: safeName,
+        cacheWritten,
+        localBackupSaved,
+        localBackupPath: localBackupSaved ? dataRelPath : undefined,
+        localBackupError,
+        shareInvoked: true,
+        shareCancelled: false,
+      };
+    } catch (shareErr) {
+      const cancelled = isCancellationError(shareErr);
+      return {
+        ok: localBackupSaved || cacheWritten,
+        method: "native-local-only",
+        filename: safeName,
+        cacheWritten,
+        localBackupSaved,
+        localBackupPath: localBackupSaved ? dataRelPath : undefined,
+        localBackupError,
+        shareInvoked: true,
+        shareCancelled: cancelled,
+        shareError: cancelled
+          ? undefined
+          : shareErr instanceof Error
+            ? shareErr.message
+            : "未能完成系统分享调用",
       };
     }
   }
@@ -291,12 +370,91 @@ export async function exportFileReliable(params: {
     a.click();
     a.remove();
     setTimeout(() => URL.revokeObjectURL(url), 2500);
-    return { ok: true, method: "web-download", savedPath: params.filename };
+    return {
+      ok: true,
+      method: "web-download",
+      filename: params.filename,
+      cacheWritten: false,
+      localBackupSaved: false,
+      shareInvoked: false,
+      shareCancelled: false,
+    };
   } catch (e) {
     return {
       ok: false,
       method: "web-download",
+      filename: params.filename,
+      cacheWritten: false,
+      localBackupSaved: false,
+      shareInvoked: false,
+      shareCancelled: false,
       error: e instanceof Error ? e.message : "文件导出失败",
     };
+  }
+}
+
+export async function listSavedNativeExports(): Promise<SavedLocalExportEntry[]> {
+  if (!Capacitor.isNativePlatform()) return [];
+  try {
+    const res = await Filesystem.readdir({
+      path: "DeerStudio",
+      directory: Directory.Data,
+    });
+    return res.files
+      .filter((f) => f.name.endsWith(".deer.zip") || f.name.endsWith(".deer.json"))
+      .map((f) => ({
+        filename: f.name,
+        sizeBytes: f.size,
+        mtime: f.mtime,
+      }))
+      .sort((a, b) => (b.mtime ?? 0) - (a.mtime ?? 0))
+      .slice(0, 10);
+  } catch {
+    return [];
+  }
+}
+
+export async function shareSavedNativeExport(
+  filename: string,
+): Promise<{ ok: boolean; cancelled: boolean; error?: string }> {
+  if (!Capacitor.isNativePlatform()) {
+    return { ok: false, cancelled: false, error: "仅原生 Android 支持本地副本再次分享。" };
+  }
+  try {
+    const { uri } = await Filesystem.getUri({
+      path: `DeerStudio/${filename}`,
+      directory: Directory.Data,
+    });
+    await Share.share({
+      title: `Deer Studio 工程包 (${filename})`,
+      text: "可离线导入续编的 Deer Studio 工程包文件（非成片视频）。",
+      files: [uri],
+      dialogTitle: "选择文件管理器或其他应用接收工程包",
+    });
+    return { ok: true, cancelled: false };
+  } catch (e) {
+    return {
+      ok: false,
+      cancelled: isCancellationError(e),
+      error: e instanceof Error ? e.message : "分享面板返回或取消",
+    };
+  }
+}
+
+export async function readSavedNativeExportFile(filename: string): Promise<File | null> {
+  if (!Capacitor.isNativePlatform()) return null;
+  try {
+    const res = await Filesystem.readFile({
+      path: `DeerStudio/${filename}`,
+      directory: Directory.Data,
+    });
+    if (typeof res.data !== "string") return null;
+    const bytes = base64ToUint8Array(res.data);
+    const copy = new Uint8Array(bytes.byteLength);
+    copy.set(bytes);
+    const mime = filename.endsWith(".json") ? "application/json" : "application/zip";
+    return new File([copy], filename, { type: mime });
+  } catch {
+    return null;
   }
 }

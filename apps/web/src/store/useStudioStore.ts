@@ -50,6 +50,11 @@ import {
   subscribeProjectSync,
   type ProposalUndoDelta,
 } from "@/lib/projectTx";
+import {
+  computeDuplicatedClipRange,
+  normalizeClipTrimRange,
+  repairInvalidTimelineClips,
+} from "@/lib/timelineClips";
 
 export type ViewMode = "storyboard" | "canvas";
 export type MobileTab = "director" | "storyboard" | "canvas" | "master";
@@ -135,6 +140,7 @@ export interface StudioState {
   // Director Copilot (isolated per project; semantic inverse delta preserves subsequent manual edits!)
   messages: DirectorMessage[];
   lastAppliedUndoDelta: ProposalUndoDelta | null;
+  lastRemovedTimelineClip: { projectId: string; clip: TimelineClip; index: number } | null;
 
   toast: ToastNotice | null;
 
@@ -190,6 +196,8 @@ export interface StudioState {
   duplicateTimelineClip: (clipId: string) => void;
   updateTimelineClip: (clipId: string, patch: Partial<TimelineClip>) => void;
   removeTimelineClip: (clipId: string) => void;
+  undoRemoveTimelineClip: () => void;
+  repairTimelineClips: () => Promise<boolean>;
   setAudioTrack: (track: TimelineAudioTrack | null) => void;
 
   // Director proposals (strict baseRevision, real 1-retry repair path!)
@@ -575,6 +583,7 @@ export const useStudioStore = create<StudioState>((set, get) => {
 
     messages: makeDefaultMessages("圣诞黏土微缩短片 · 四镜连续样片"),
     lastAppliedUndoDelta: null,
+    lastRemovedTimelineClip: null,
     toast: null,
 
     refreshGatewayAndRuns: async () => {
@@ -682,6 +691,7 @@ export const useStudioStore = create<StudioState>((set, get) => {
         selectedNodeId: null,
         lastCreatedBatchNodeIds: [],
         lastAppliedUndoDelta: null,
+        lastRemovedTimelineClip: null,
       }));
       await get().hydrate();
       const label = get().usage.label;
@@ -775,6 +785,7 @@ export const useStudioStore = create<StudioState>((set, get) => {
         activeApproval: null,
         lastCreatedBatchNodeIds: [],
         lastAppliedUndoDelta: null, // Strictly isolate undo across projects!
+        lastRemovedTimelineClip: null,
         messages: makeDefaultMessages(g.title),
       });
       get().pushToast("success", `已新建空白工程「${g.title}」（节点 ID 与撤销栈已完全独立）。`);
@@ -800,6 +811,7 @@ export const useStudioStore = create<StudioState>((set, get) => {
         activeApproval: null,
         lastCreatedBatchNodeIds: [],
         lastAppliedUndoDelta: null,
+        lastRemovedTimelineClip: null,
         messages: makeDefaultMessages(g.title),
       });
       get().pushToast("success", `已复制独立圣诞示例工程「${g.title}」。`);
@@ -824,6 +836,7 @@ export const useStudioStore = create<StudioState>((set, get) => {
         activeApproval: null,
         lastCreatedBatchNodeIds: [],
         lastAppliedUndoDelta: null, // Strictly isolate undo across projects!
+        lastRemovedTimelineClip: null,
         messages: makeDefaultMessages(row.graph.title),
       });
     },
@@ -1205,11 +1218,14 @@ export const useStudioStore = create<StudioState>((set, get) => {
         mutate: (latest, now) => {
           const src = latest.timeline.clips.find((c) => c.clipId === clipId);
           if (!src) return { reject: "源裁段已不存在" };
+          // Codex Round-6 P0 fix: guaranteed valid 0 <= trimStartSec < trimEndSec even for 0.5s / 1.0s clips!
+          const nextRange = computeDuplicatedClipRange(src);
           const copy: TimelineClip = {
             ...structuredClone(src),
             clipId: `clip_${now.toString(36)}_${Math.random().toString(36).slice(2, 5)}`,
             label: `${src.label}（复用裁段）`,
-            trimStartSec: Math.min(src.trimEndSec - 1, src.trimStartSec + 1),
+            trimStartSec: nextRange.trimStartSec,
+            trimEndSec: nextRange.trimEndSec,
             order: latest.timeline.clips.length,
             transitionAfter: { type: "cut", durationSec: 0 },
           };
@@ -1235,6 +1251,12 @@ export const useStudioStore = create<StudioState>((set, get) => {
           const target = latest.timeline.clips.find((c) => c.clipId === clipId);
           if (!target) return null;
           Object.assign(target, patch);
+          // Enforce shared invariant on every trim mutation: 0 <= trimStartSec < trimEndSec
+          if (patch.trimStartSec !== undefined || patch.trimEndSec !== undefined) {
+            const norm = normalizeClipTrimRange(target.trimStartSec, target.trimEndSec);
+            target.trimStartSec = norm.trimStartSec;
+            target.trimEndSec = norm.trimEndSec;
+          }
           return latest;
         },
       }).then((res) => {
@@ -1245,6 +1267,7 @@ export const useStudioStore = create<StudioState>((set, get) => {
 
     removeTimelineClip: (clipId) => {
       const { graph, tenantId } = get();
+      let removedSnapshot: { projectId: string; clip: TimelineClip; index: number } | null = null;
       void commitProjectMutation({
         tenantId,
         projectId: graph.projectId,
@@ -1252,15 +1275,87 @@ export const useStudioStore = create<StudioState>((set, get) => {
         commutable: true,
         revisionKind: "content",
         mutate: (latest) => {
+          const idx = latest.timeline.clips.findIndex((c) => c.clipId === clipId);
+          if (idx < 0) return null;
+          removedSnapshot = {
+            projectId: latest.projectId,
+            clip: structuredClone(latest.timeline.clips[idx]!),
+            index: idx,
+          };
           latest.timeline.clips = latest.timeline.clips
             .filter((c) => c.clipId !== clipId)
-            .map((c, idx) => ({ ...c, order: idx }));
+            .map((c, i) => ({ ...c, order: i }));
           return latest;
         },
       }).then((res) => {
         if (!res.ok || get().graph.projectId !== graph.projectId) return;
-        set({ graph: res.graph, activeQuote: null, activeApproval: null });
+        set({
+          graph: res.graph,
+          activeQuote: null,
+          activeApproval: null,
+          lastRemovedTimelineClip: removedSnapshot ?? get().lastRemovedTimelineClip,
+        });
+        if (removedSnapshot) {
+          get().pushToast(
+            "info",
+            `已移出「${removedSnapshot.clip.label}」，可在时间线点击「撤销删除」或从上方重新加入。`,
+          );
+        }
       });
+    },
+
+    undoRemoveTimelineClip: () => {
+      const { lastRemovedTimelineClip, graph, tenantId } = get();
+      if (!lastRemovedTimelineClip || lastRemovedTimelineClip.projectId !== graph.projectId) {
+        set({ lastRemovedTimelineClip: null });
+        return;
+      }
+      const restore = lastRemovedTimelineClip;
+      void commitProjectMutation({
+        tenantId,
+        projectId: graph.projectId,
+        expectedRevision: graph.revision,
+        commutable: true,
+        revisionKind: "content",
+        mutate: (latest) => {
+          const insertAt = Math.max(0, Math.min(restore.index, latest.timeline.clips.length));
+          const copy = structuredClone(restore.clip);
+          const norm = normalizeClipTrimRange(copy.trimStartSec, copy.trimEndSec);
+          copy.trimStartSec = norm.trimStartSec;
+          copy.trimEndSec = norm.trimEndSec;
+          latest.timeline.clips.splice(insertAt, 0, copy);
+          latest.timeline.clips = latest.timeline.clips.map((c, i) => ({ ...c, order: i }));
+          return latest;
+        },
+      }).then((res) => {
+        if (!res.ok || get().graph.projectId !== graph.projectId) return;
+        set({
+          graph: res.graph,
+          lastRemovedTimelineClip: null,
+          activeQuote: null,
+          activeApproval: null,
+        });
+        get().pushToast("success", `已恢复片段「${restore.clip.label}」。`);
+      });
+    },
+
+    repairTimelineClips: async () => {
+      const { graph, tenantId } = get();
+      const res = await commitProjectMutation({
+        tenantId,
+        projectId: graph.projectId,
+        expectedRevision: graph.revision,
+        commutable: true,
+        revisionKind: "content",
+        mutate: (latest) => {
+          latest.timeline.clips = repairInvalidTimelineClips(latest.timeline.clips);
+          return latest;
+        },
+      });
+      if (!res.ok || get().graph.projectId !== graph.projectId) return false;
+      set({ graph: res.graph, activeQuote: null, activeApproval: null });
+      get().pushToast("success", "已修正时间线异常裁点，现在可安全导出并交接工程包。");
+      return true;
     },
 
     setAudioTrack: (track) => {
@@ -2071,6 +2166,7 @@ export const useStudioStore = create<StudioState>((set, get) => {
           projects: allRows.map((r) => ({ projectId: r.projectId, title: r.title, updatedAt: r.updatedAt })),
           selectedNodeId: boundGraph.nodes[0]?.id ?? null,
           lastAppliedUndoDelta: null,
+          lastRemovedTimelineClip: null,
           activeQuote: null,
           activeApproval: null,
           messages: makeDefaultMessages(boundGraph.title),
@@ -2097,6 +2193,7 @@ export const useStudioStore = create<StudioState>((set, get) => {
         projects: allRows.map((r) => ({ projectId: r.projectId, title: r.title, updatedAt: r.updatedAt })),
         selectedNodeId: res.data.graph.nodes[0]?.id ?? null,
         lastAppliedUndoDelta: null,
+        lastRemovedTimelineClip: null,
         activeQuote: null,
         activeApproval: null,
         messages: makeDefaultMessages(res.data.graph.title),
