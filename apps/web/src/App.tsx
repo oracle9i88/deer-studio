@@ -1,5 +1,5 @@
-import React, { lazy, Suspense, useEffect } from "react";
-import { X } from "lucide-react";
+import React, { lazy, Suspense, useEffect, useState } from "react";
+import { SlidersHorizontal, X } from "lucide-react";
 import { useStudioStore } from "@/store/useStudioStore";
 import { ABComparatorModal } from "./components/ABComparatorModal";
 import { ApprovalModal } from "./components/ApprovalModal";
@@ -21,11 +21,14 @@ const CanvasFallback = () => (
 );
 
 export const App: React.FC = () => {
-  const { hydrate, viewMode, mobileTab, toast, clearToast } = useStudioStore();
+  const { hydrate, viewMode, mobileTab, selectedNodeId, graph, toast, clearToast } = useStudioStore();
+  const [mobileInspectorOpen, setMobileInspectorOpen] = useState(false);
 
   useEffect(() => {
     void hydrate();
   }, [hydrate]);
+
+  const selectedNode = graph.nodes.find((n) => n.id === selectedNodeId);
 
   return (
     <div className="h-dvh w-screen flex flex-col overflow-hidden bg-[#0b0e0d] text-[#f1f4f2]">
@@ -72,6 +75,42 @@ export const App: React.FC = () => {
           </div>
         )}
       </main>
+
+      {/* Mobile Quick Node-Inspector Trigger & Slide-Up Drawer (< md) */}
+      {(mobileTab === "storyboard" || mobileTab === "canvas") && selectedNode && !mobileInspectorOpen && (
+        <button
+          type="button"
+          onClick={() => setMobileInspectorOpen(true)}
+          className="md:hidden fixed right-3 bottom-[68px] z-30 flex items-center gap-1.5 px-3 py-2 rounded-lg bg-[#161d1a] border border-[#df9e42]/70 text-[#f1f4f2] text-[13px] font-medium shadow-xl cursor-pointer"
+        >
+          <SlidersHorizontal className="w-3.5 h-3.5 text-[#df9e42]" />
+          <span className="max-w-[140px] truncate">编辑：{selectedNode.title}</span>
+        </button>
+      )}
+      {mobileInspectorOpen && (
+        <div
+          className="md:hidden fixed inset-0 z-40 bg-black/70 flex flex-col justify-end"
+          role="dialog"
+          aria-modal="true"
+          aria-label="移动端节点参数抽屉"
+        >
+          <div className="h-[78dvh] rounded-t-2xl bg-[#101513] border-t border-[#34433c] flex flex-col overflow-hidden">
+            <div className="px-4 py-3 border-b border-[#242f2a] flex items-center justify-between">
+              <span className="text-[15px] font-semibold text-[#f1f4f2]">节点参数编辑</span>
+              <button
+                type="button"
+                onClick={() => setMobileInspectorOpen(false)}
+                className="p-1 text-[#98a8a0] hover:text-[#f1f4f2] cursor-pointer"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+            <div className="flex-1 min-h-0 overflow-hidden">
+              <DirectorSidebar forcedTab="inspector" />
+            </div>
+          </div>
+        </div>
+      )}
 
       <MobileBottomNav />
 

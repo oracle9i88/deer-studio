@@ -125,7 +125,7 @@ export const StoryboardView: React.FC = () => {
               >
                 <div className="flex items-center justify-between gap-2 mb-2">
                   <h3 className="text-[14px] font-semibold text-[#f1f4f2]">{node.title}</h3>
-                  <span className="text-[13px] text-[#df9e42]">点击右侧微调焦段与运镜</span>
+                  <span className="text-[13px] text-[#df9e42]">点击微调焦段与运镜</span>
                 </div>
                 <p className="text-[14px] text-[#f1f4f2] mb-2">{compiled.summaryZh}</p>
                 <p className="text-[13px] text-[#98a8a0] bg-[#0b0e0d] rounded-md px-3 py-2 border border-[#242f2a]">

@@ -241,8 +241,10 @@ export const CanvasView: React.FC = () => {
         nodes={flowNodes}
         edges={flowEdges}
         nodeTypes={NODE_TYPES}
+        minZoom={0.22}
+        maxZoom={1.6}
         fitView
-        fitViewOptions={{ padding: 0.16 }}
+        fitViewOptions={{ padding: 0.14 }}
         onNodeClick={(_evt, n) => selectNode(n.id)}
         onNodeDragStop={(_evt, n) => moveNodePosition(n.id, n.position)}
         onConnect={handleConnect}
@@ -251,7 +253,9 @@ export const CanvasView: React.FC = () => {
         <Background variant={BackgroundVariant.Dots} gap={22} size={1.2} color="#25302b" />
         <Controls position="bottom-right" />
         <MiniMap
-          position="top-right"
+          position="bottom-left"
+          className="!hidden xl:!block !bottom-12 !left-3"
+          style={{ width: 148, height: 92 }}
           nodeColor={(n) => (n.selected ? "#df9e42" : "#2a3731")}
           maskColor="rgba(11, 14, 13, 0.72)"
         />

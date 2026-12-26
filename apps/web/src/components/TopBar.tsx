@@ -76,20 +76,20 @@ export const TopBar: React.FC = () => {
       <div
         role="tablist"
         aria-label="工作区视图"
-        className="hidden md:inline-flex items-center rounded-lg bg-[#0b0e0d] p-0.5 border border-[#242f2a]"
+        className="hidden md:inline-flex shrink-0 items-center rounded-lg bg-[#0b0e0d] p-0.5 border border-[#242f2a]"
       >
         <button
           role="tab"
           type="button"
           aria-selected={viewMode === "storyboard"}
           onClick={() => setViewMode("storyboard")}
-          className={`flex items-center gap-1.5 px-3 py-1 rounded-md text-[13px] font-medium transition-colors duration-150 cursor-pointer ${
+          className={`flex items-center gap-1.5 whitespace-nowrap px-3 py-1 rounded-md text-[13px] font-medium transition-colors duration-150 cursor-pointer ${
             viewMode === "storyboard"
               ? "bg-[#1d2521] text-[#f1f4f2]"
               : "text-[#98a8a0] hover:text-[#f1f4f2]"
           }`}
         >
-          <Film className="w-3.5 h-3.5" />
+          <Film className="w-3.5 h-3.5 shrink-0" />
           <span>分镜流</span>
         </button>
         <button
@@ -97,13 +97,13 @@ export const TopBar: React.FC = () => {
           type="button"
           aria-selected={viewMode === "canvas"}
           onClick={() => setViewMode("canvas")}
-          className={`flex items-center gap-1.5 px-3 py-1 rounded-md text-[13px] font-medium transition-colors duration-150 cursor-pointer ${
+          className={`flex items-center gap-1.5 whitespace-nowrap px-3 py-1 rounded-md text-[13px] font-medium transition-colors duration-150 cursor-pointer ${
             viewMode === "canvas"
               ? "bg-[#1d2521] text-[#f1f4f2]"
               : "text-[#98a8a0] hover:text-[#f1f4f2]"
           }`}
         >
-          <GitBranch className="w-3.5 h-3.5" />
+          <GitBranch className="w-3.5 h-3.5 shrink-0" />
           <span>无限画布</span>
         </button>
       </div>
