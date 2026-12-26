@@ -35,8 +35,11 @@ import {
 import { studioDb, type StoredRunRow } from "@/lib/db";
 import {
   detectGatewayTransport,
+  getActiveLedgerInfo,
+  notifyStudioTabs,
   studioGateway,
   subscribeStudioGatewaySync,
+  type ActiveLedgerInfo,
   type GatewayTransportMode,
 } from "@/lib/gatewayClient";
 import { getOrCreateExecutionIntent } from "@/lib/persistentGateway";
@@ -87,6 +90,9 @@ export interface StudioState {
   // Memory-only credentials & session epoch (NEVER written to localStorage!)
   tenantId: string;
   backendMode: GatewayTransportMode;
+  ledgerInfo: ActiveLedgerInfo;
+  usageStaleAt: number | null;
+  usageUnavailable: boolean;
   sessionEpoch: number;
   h3KeyMemory: string;
   llmKeyMemory: string;
@@ -134,6 +140,7 @@ export interface StudioState {
   // Lifecycle & tenant switching
   hydrate: () => Promise<void>;
   refreshGatewayAndRuns: () => Promise<void>;
+  reconnectLedger: () => Promise<void>;
   switchTenant: (nextTenantId: string) => Promise<void>;
   logoutAndClearMemory: () => void;
   setMemoryCredentials: (patch: {
@@ -325,6 +332,7 @@ async function applyBatchOutcomesToProject(params: {
       batchId: batch.batchId,
       remoteJobId: job.jobId,
       upstreamId: job.upstreamId,
+      mergeJobId: job.mergeJobId,
       reservations: job.reservations,
       artifactIds: job.artifactIds,
       previewUrls: job.previewUrls,
@@ -399,6 +407,15 @@ async function applyBatchOutcomesToProject(params: {
               node.enhancedPreviewUrl = undefined;
             }
           }
+          // Bind real immutable artifactId onto matching timeline clips so P0-3 trim checks & P1-2 merge_jobs reference exact owned artifacts!
+          for (const clip of targetGraph.timeline.clips) {
+            if (clip.sourceNodeId !== node.id) continue;
+            if (clip.artifactVariant === "enhanced") {
+              clip.artifactId = run.artifactIds.enhanced;
+            } else if (run.artifactIds.orig) {
+              clip.artifactId = run.artifactIds.orig;
+            }
+          }
           node.updatedAt = txNow;
           localLinked += 1;
         }
@@ -424,12 +441,43 @@ export const useStudioStore = create<StudioState>((set, get) => {
     }
   });
 
-  const scheduleBatchPoll = (tenantId: string, projectId: string, batchId: string) => {
+  const scheduleBatchPoll = (
+    tenantId: string,
+    projectId: string,
+    batchId: string,
+    retryCount = 0,
+  ) => {
     if (pollTimers.has(batchId)) return;
+    const delayMs = retryCount === 0 ? 950 : Math.min(4000, 1000 * Math.pow(1.5, retryCount));
     const t = setTimeout(async () => {
       pollTimers.delete(batchId);
-      const batch = await studioGateway.getBatch(tenantId, batchId);
-      if (!batch) return;
+      const pollRes = await studioGateway.getBatch(tenantId, batchId);
+
+      // Codex P0-1: Transient network/poll drop MUST retry read-only polling with backoff,
+      // and if still unreachable transition to `unknown` (NEVER stall silently or mark failed!).
+      if (!pollRes.ok) {
+        if (pollRes.transient && retryCount < 5) {
+          scheduleBatchPoll(tenantId, projectId, batchId, retryCount + 1);
+          return;
+        }
+        const stuckRows = (await studioDb.runs.where("projectId").equals(projectId).toArray()).filter(
+          (r) => r.tenantId === tenantId && r.batchId === batchId && (r.status === "running" || r.status === "submitting"),
+        );
+        if (stuckRows.length > 0) {
+          await studioDb.runs.bulkPut(
+            stuckRows.map((r) => ({
+              ...r,
+              status: "unknown",
+              error: `状态轮询中断（${pollRes.error}）：请点「待核对」向原账本只读查询恢复，严禁换键重发。`,
+              updatedAt: Date.now(),
+            })),
+          );
+          if (get().tenantId === tenantId) await get().refreshGatewayAndRuns();
+        }
+        return;
+      }
+
+      const batch = pollRes.batch;
       const localRuns = (await studioDb.runs.where("projectId").equals(projectId).toArray()).filter(
         (r) => r.tenantId === tenantId && (r.batchId === batchId || r.idempotencyKey === batch.idempotencyKey),
       );
@@ -437,7 +485,7 @@ export const useStudioStore = create<StudioState>((set, get) => {
 
       const allTerminal = batch.jobs.every((j) => j.status === "succeeded" || j.status === "failed");
       if (!allTerminal) {
-        scheduleBatchPoll(tenantId, projectId, batchId);
+        scheduleBatchPoll(tenantId, projectId, batchId, 0);
         return;
       }
 
@@ -455,6 +503,7 @@ export const useStudioStore = create<StudioState>((set, get) => {
         const enhFailCnt = updatedRuns.filter(
           (r) => r.status === "succeeded" && r.error && r.error.includes("精修"),
         ).length;
+        const mergeRun = updatedRuns.find((r) => r.status === "succeeded" && r.mergeJobId);
         if (failedCnt > 0) {
           get().pushToast(
             "warning",
@@ -465,17 +514,25 @@ export const useStudioStore = create<StudioState>((set, get) => {
             "warning",
             "原片生成成功并已保留；精修阶段失败，精修费用已单独释放退回，A/B 示例图已清空。",
           );
+        } else if (mergeRun) {
+          get().pushToast(
+            "success",
+            `合片任务 ${mergeRun.mergeJobId} 已持久化完成（离线样片预览，时间线与裁点可按原键恢复）。`,
+          );
         } else {
           get().pushToast("success", `批次 ${batch.batchId} 全部完成，账本与不可变产物已持久化。`);
         }
       }
-    }, 950);
+    }, delayMs);
     pollTimers.set(batchId, t);
   };
 
   return {
     tenantId: "tenant_alpha",
-    backendMode: "local-indexeddb",
+    backendMode: "local-demo",
+    ledgerInfo: getActiveLedgerInfo(),
+    usageStaleAt: null,
+    usageUnavailable: false,
     sessionEpoch: 1,
     h3KeyMemory: "",
     llmKeyMemory: "",
@@ -514,25 +571,43 @@ export const useStudioStore = create<StudioState>((set, get) => {
 
     refreshGatewayAndRuns: async () => {
       const { tenantId, graph } = get();
-      const [usage, ledger, storedProj, allRuns] = await Promise.all([
+      const [usageRes, ledgerRes, storedProj, allRuns] = await Promise.all([
         studioGateway.getTenantUsage(tenantId),
         studioGateway.getLedger(tenantId),
         studioDb.projects.get(graph.projectId),
         studioDb.runs.where("tenantId").equals(tenantId).reverse().sortBy("createdAt"),
       ]);
+      const info = getActiveLedgerInfo();
       const nextGraph = storedProj && storedProj.tenantId === tenantId ? storedProj.graph : graph;
       const resolvedAssetUrls = await resolveGraphAssetUrls(tenantId, nextGraph);
-      set({
+      set((s) => ({
+        backendMode: info.mode,
+        ledgerInfo: info,
         graph: nextGraph,
         resolvedAssetUrls,
         runs: refreshRunStaleness(nextGraph, allRuns),
-        usage,
-        ledger,
-      });
+        usage: usageRes.usage ?? s.usage,
+        usageStaleAt: usageRes.stale ? usageRes.cachedAt : null,
+        usageUnavailable: !usageRes.ok && !usageRes.usage,
+        ledger: ledgerRes.ok ? ledgerRes.entries : s.ledger,
+      }));
+    },
+
+    reconnectLedger: async () => {
+      const info = await detectGatewayTransport();
+      set({ backendMode: info.mode, ledgerInfo: info });
+      if (info.mode === "sqlite-bff") {
+        await get().refreshGatewayAndRuns();
+        await get().reconcilePendingRuns(true);
+        get().pushToast("success", `已重新连接原 SQLite 账本（${info.ledgerInstanceId}）。`);
+      } else {
+        await get().refreshGatewayAndRuns();
+        get().pushToast("warning", `原账本仍不可达（${info.error ?? "请确认 BFF 已启动"}），离线编辑不受影响。`);
+      }
     },
 
     hydrate: async () => {
-      const backendMode = await detectGatewayTransport();
+      const info = await detectGatewayTransport();
       const { tenantId } = get();
       const rows = await studioDb.projects.where("tenantId").equals(tenantId).reverse().sortBy("updatedAt");
       let activeGraph: CanvasGraph;
@@ -543,26 +618,31 @@ export const useStudioStore = create<StudioState>((set, get) => {
         activeGraph = rows[0]!.graph;
       }
       const allRows = await studioDb.projects.where("tenantId").equals(tenantId).reverse().sortBy("updatedAt");
-      const [usage, ledger, allRuns, resolvedAssetUrls] = await Promise.all([
+      const [usageRes, ledgerRes, allRuns, resolvedAssetUrls] = await Promise.all([
         studioGateway.getTenantUsage(tenantId),
         studioGateway.getLedger(tenantId),
         studioDb.runs.where("tenantId").equals(tenantId).reverse().sortBy("createdAt"),
         resolveGraphAssetUrls(tenantId, activeGraph),
       ]);
+      const updatedInfo = getActiveLedgerInfo();
 
       set({
-        backendMode,
+        backendMode: updatedInfo.mode,
+        ledgerInfo: updatedInfo,
         projects: allRows.map((r) => ({ projectId: r.projectId, title: r.title, updatedAt: r.updatedAt })),
         graph: activeGraph,
         resolvedAssetUrls,
         runs: refreshRunStaleness(activeGraph, allRuns),
-        usage,
-        ledger,
+        usage: usageRes.usage ?? defaultUsage(tenantId),
+        usageStaleAt: usageRes.stale ? usageRes.cachedAt : null,
+        usageUnavailable: !usageRes.ok && !usageRes.usage,
+        ledger: ledgerRes.ok ? ledgerRes.entries : [],
         selectedNodeId: activeGraph.nodes.find((n) => n.kind === "video")?.id ?? activeGraph.nodes[0]?.id ?? null,
         messages: makeDefaultMessages(activeGraph.title),
       });
 
-      // Boot recovery: automatically reconcile `submitting` and `running` rows (leaving `unknown` visible for explicit or auto check!)
+      // Boot recovery: reconcile `submitting` and `running` rows strictly against their bound ledger!
+      // If bound ledger is currently unreachable, keep/promote them to `unknown` (NEVER false "未扣费"!).
       const hasInflight = allRuns.some((r) => r.status === "submitting" || r.status === "running");
       if (hasInflight) {
         await get().reconcilePendingRuns(false);
@@ -1038,7 +1118,7 @@ export const useStudioStore = create<StudioState>((set, get) => {
     },
 
     syncVideoNodesToTimeline: (nodeIds, strategy) => {
-      const { graph, tenantId } = get();
+      const { graph, tenantId, runs } = get();
       void commitProjectMutation({
         tenantId,
         projectId: graph.projectId,
@@ -1052,10 +1132,18 @@ export const useStudioStore = create<StudioState>((set, get) => {
             const node = nodeMap.get(nid);
             if (!node || node.kind !== "video") continue;
             const sec = (node.config as { seconds?: number }).seconds ?? 5;
+            const latestRun = runs.find(
+              (r) => r.projectId === latest.projectId && r.nodeId === node.id && r.status === "succeeded",
+            );
+            const variant: "orig" | "enhanced" =
+              latestRun?.artifactIds.enhanced ? "enhanced" : "orig";
+            const boundArtifactId =
+              variant === "enhanced" ? latestRun?.artifactIds.enhanced : latestRun?.artifactIds.orig;
             baseClips.push({
               clipId: `clip_${now.toString(36)}_${baseClips.length}`,
               sourceNodeId: node.id,
-              artifactVariant: node.enhancedPreviewUrl ? "enhanced" : "orig",
+              artifactId: boundArtifactId,
+              artifactVariant: variant,
               label: node.title,
               trimStartSec: 0,
               trimEndSec: sec,
@@ -1518,13 +1606,70 @@ export const useStudioStore = create<StudioState>((set, get) => {
       const nodeMap = new Map(graph.nodes.map((n) => [n.id, n]));
 
       try {
+        // 0. Codex P0-2: Re-check IndexedDB pending & post-quote runs RIGHT BEFORE submit!
+        //    Blocks pre-opened overlapping quotes on Tab B after Tab A has already submitted!
+        const freshProjectRuns = (await studioDb.runs.where("projectId").equals(capturedProjectId).toArray()).filter(
+          (r) => r.tenantId === capturedTenantId,
+        );
+        const blockedOverlap: Array<{ nodeId: string; nodeTitle: string; status: string }> = [];
+        let supersededMessage: string | null = null;
+
+        for (const item of activeQuote.items) {
+          const pendingConflict = freshProjectRuns.find(
+            (r) =>
+              r.nodeId === item.nodeId &&
+              r.intentId !== activeExecutionIntentId &&
+              (r.status === "unknown" || r.status === "submitting" || r.status === "running"),
+          );
+          if (pendingConflict) {
+            blockedOverlap.push({
+              nodeId: item.nodeId,
+              nodeTitle: item.nodeTitle,
+              status: pendingConflict.status,
+            });
+            continue;
+          }
+          const newerCompleted = freshProjectRuns.find(
+            (r) =>
+              r.nodeId === item.nodeId &&
+              r.intentId !== activeExecutionIntentId &&
+              r.op === item.op &&
+              r.createdAt >= activeQuote.createdAt &&
+              r.status === "succeeded",
+          );
+          if (newerCompleted) {
+            supersededMessage = `该报价生成后，镜头「${item.nodeTitle}」已在另一标签页执行完成；旧报价已自动失效，如需重做请重新询价确认。`;
+          }
+        }
+
+        if (blockedOverlap.length > 0 || supersededMessage) {
+          set({
+            activeQuote: null,
+            activeExecutionIntentId: null,
+            activeEnhanceSpecs: null,
+            pendingQuoteGuard: blockedOverlap.length > 0 ? { blockedNodes: blockedOverlap } : null,
+            activeQuoteError:
+              supersededMessage ??
+              `另一标签页已对 ${blockedOverlap.length} 个重叠镜头发起提交，此旧报价已自动失效，请先核对原单状态。`,
+          });
+          await get().refreshGatewayAndRuns();
+          return;
+        }
+
+        // Bind exact ledger affinity BEFORE submit (Codex P0-1)
+        const currentLedger = getActiveLedgerInfo();
+        if (currentLedger.mode === "bff-unreachable" || !currentLedger.ledgerInstanceId) {
+          set({
+            activeQuoteError: "原 SQLite 账本当前不可达，已阻止提交；请先重连账本后再操作。",
+          });
+          return;
+        }
+
         // 1. Codex First-Batch C: Deterministic runId keyed by (tenant, project, executionIntentId, nodeId)
-        //    so two open tabs confirming the SAME intent upsert the EXACT SAME rows (NEVER 6 duplicates for 3 jobs!).
         const pendingRows: StoredRunRow[] = [];
         for (const item of activeQuote.items) {
           const deterministicRunId = `run_${capturedTenantId}_${capturedProjectId}_${activeExecutionIntentId}_${item.nodeId}`;
           const existing = await studioDb.runs.get(deterministicRunId);
-          // If another tab ALREADY completed this exact intent+node, keep its existing terminal state!
           if (existing && (existing.status === "succeeded" || existing.status === "failed") && existing.batchId) {
             pendingRows.push(existing);
             continue;
@@ -1540,6 +1685,8 @@ export const useStudioStore = create<StudioState>((set, get) => {
             intentId: activeExecutionIntentId,
             idempotencyKey,
             tenantId: capturedTenantId,
+            ledgerEnv: currentLedger.env,
+            ledgerInstanceId: currentLedger.ledgerInstanceId,
             inputDigest: item.inputDigest,
             baseInputDigest,
             sourceArtifactId: item.sourceArtifactId,
@@ -1556,8 +1703,9 @@ export const useStudioStore = create<StudioState>((set, get) => {
           });
         }
         await studioDb.runs.bulkPut(pendingRows);
+        notifyStudioTabs(); // Immediately alert sibling tabs of in-flight overlap!
 
-        // 2. Single transactional Approve + Submit routed to local SQLite BFF (or IndexedDB fallback)!
+        // 2. Single transactional Approve + Submit routed to local SQLite BFF (or isolated local-demo)!
         const res = await studioGateway.approveAndSubmitBatch({
           graph,
           quoteId: activeQuote.quoteId,
@@ -1571,16 +1719,19 @@ export const useStudioStore = create<StudioState>((set, get) => {
         });
 
         if (!res.ok) {
-          if (res.error.code === "RECEIPT_DROPPED_SIMULATED") {
+          // Codex P0-1: ANY uncertain receipt (simulated drop OR real HTTP disconnect / truncated JSON / 5xx)
+          // MUST close the approval modal and persist `unknown` bound to the original ledger!
+          if (res.uncertainReceipt) {
             const unknownRows: StoredRunRow[] = pendingRows.map((r) => ({
               ...r,
               approvalId: res.approval?.approvalId,
               status: "unknown",
               progress: 25,
-              error: "网络中断未收到回执：网关可能已受理，请点「核对恢复原单」，严禁换键重发。",
+              error: res.error.message,
               updatedAt: Date.now(),
             }));
             await studioDb.runs.bulkPut(unknownRows);
+            notifyStudioTabs();
             await get().refreshGatewayAndRuns();
             set({
               openModal: null,
@@ -1592,8 +1743,27 @@ export const useStudioStore = create<StudioState>((set, get) => {
             });
             get().pushToast(
               "warning",
-              "已模拟断网丢回执：受理记录已持久化，请点顶部「待核对」找回原单。",
+              "提交响应未完整到达：已锁定原幂等键与原账本，请点顶部「待核对」找回原单，严禁换键重发。",
             );
+            return;
+          }
+
+          // Authoritative pre-batch refusal BEFORE reservation (overlap / superseded / BFF unreachable on /api/approvals)
+          if (
+            res.error.code === "OVERLAPPING_INFLIGHT_JOB" ||
+            res.error.code === "QUOTE_SUPERSEDED_BY_NEWER_EXECUTION" ||
+            getActiveLedgerInfo().mode === "bff-unreachable"
+          ) {
+            for (const r of pendingRows) {
+              if (r.status === "submitting") await studioDb.runs.delete(r.runId);
+            }
+            await get().refreshGatewayAndRuns();
+            set({
+              activeQuote: null,
+              activeExecutionIntentId: null,
+              activeEnhanceSpecs: null,
+              activeQuoteError: res.error.message,
+            });
             return;
           }
 
@@ -1611,7 +1781,7 @@ export const useStudioStore = create<StudioState>((set, get) => {
           return;
         }
 
-        // 3. Persist accepted batchId, jobIds & upstreamIds immediately (merging cleanly with any prior row for same job)
+        // 3. Persist accepted batchId, jobIds, upstreamIds & mergeJobId immediately
         const batch = res.batch;
         const existingProjectRuns = await studioDb.runs
           .where("projectId")
@@ -1621,7 +1791,6 @@ export const useStudioStore = create<StudioState>((set, get) => {
 
         for (const row of pendingRows) {
           const matched = batch.jobs.find((j) => j.nodeId === row.nodeId);
-          // Merge by (batchId, remoteJobId) if another local row already holds this exact remote job
           const canonicalPrior = matched
             ? existingProjectRuns.find(
                 (r) =>
@@ -1635,6 +1804,7 @@ export const useStudioStore = create<StudioState>((set, get) => {
             await studioDb.runs.delete(row.runId);
             acceptedRows.push({
               ...canonicalPrior,
+              mergeJobId: matched?.mergeJobId ?? canonicalPrior.mergeJobId,
               status:
                 matched?.status === "succeeded" || matched?.status === "failed"
                   ? matched.status
@@ -1653,6 +1823,7 @@ export const useStudioStore = create<StudioState>((set, get) => {
             batchId: batch.batchId,
             remoteJobId: matched?.jobId,
             upstreamId: matched?.upstreamId,
+            mergeJobId: matched?.mergeJobId,
             reservations: matched?.reservations ?? [],
             status: matched?.status === "succeeded" || matched?.status === "failed" ? matched.status : "running",
             progress: matched?.status === "succeeded" ? 100 : 45,
@@ -1664,6 +1835,7 @@ export const useStudioStore = create<StudioState>((set, get) => {
         }
 
         await studioDb.runs.bulkPut(acceptedRows);
+        notifyStudioTabs();
         await get().refreshGatewayAndRuns();
         set({
           openModal: null,
@@ -1684,8 +1856,39 @@ export const useStudioStore = create<StudioState>((set, get) => {
           });
           await get().refreshGatewayAndRuns();
         } else {
-          get().pushToast("info", `批次 ${batch.batchId} 已受理并预占配额，正在执行 ${batch.jobs.length} 项任务…`);
+          const mergeJob = batch.jobs.find((j) => j.mergeJobId);
+          get().pushToast(
+            "info",
+            mergeJob
+              ? `合片任务 ${mergeJob.mergeJobId} 已受理并持久化，正在生成离线样片预览…`
+              : `批次 ${batch.batchId} 已受理并预占配额，正在执行 ${batch.jobs.length} 项任务…`,
+          );
           scheduleBatchPoll(capturedTenantId, capturedProjectId, batch.batchId);
+        }
+      } catch (e) {
+        // Final safety net: unexpected client exception AFTER pendingRows were written -> NEVER leave stuck in submitting!
+        const errMsg = e instanceof Error ? e.message : "提交过程中发生异常，状态待核对";
+        const persisted = (await studioDb.runs.where("idempotencyKey").equals(idempotencyKey).toArray()).filter(
+          (r) => r.tenantId === capturedTenantId && r.status === "submitting",
+        );
+        if (persisted.length > 0) {
+          await studioDb.runs.bulkPut(
+            persisted.map((r) => ({
+              ...r,
+              status: "unknown",
+              progress: 25,
+              error: `提交异常中断（${errMsg}）：已保留原幂等键进入待核对，严禁换键重发。`,
+              updatedAt: Date.now(),
+            })),
+          );
+          set({
+            openModal: null,
+            activeQuote: null,
+            activeEnhanceSpecs: null,
+            activeApproval: null,
+            activeExecutionIntentId: null,
+          });
+          await get().refreshGatewayAndRuns();
         }
       } finally {
         syncSubmitLock = false;
@@ -1716,20 +1919,22 @@ export const useStudioStore = create<StudioState>((set, get) => {
 
       for (const groupRows of groups.values()) {
         const first = groupRows[0]!;
+        // Codex P0-1: Pass bound ledger identity strictly; NEVER allow a different ledger to claim "未受理"!
         const resolved = await studioGateway.resolveByIdempotency({
           tenantId,
           op: "batch",
           idempotencyKey: first.idempotencyKey,
+          expectedLedgerEnv: first.ledgerEnv,
+          expectedLedgerInstanceId: first.ledgerInstanceId,
         });
 
-        // Codex First-Batch A: Query failure MUST keep `unknown` and NEVER claim "未扣费"!
         if (!resolved.ok) {
           queryFailedCount += 1;
           await studioDb.runs.bulkPut(
             groupRows.map((r) => ({
               ...r,
               status: "unknown",
-              error: `核对请求失败，状态仍未知（切勿换键重发）：${resolved.error}`,
+              error: resolved.error,
               updatedAt: Date.now(),
             })),
           );
@@ -1743,7 +1948,7 @@ export const useStudioStore = create<StudioState>((set, get) => {
               ...r,
               status: "failed",
               progress: 0,
-              error: "经网关权威核对，该幂等键确未被受理、未发生预占。",
+              error: `经原账本（${first.ledgerInstanceId}）权威核对，该幂等键确未被受理、未发生预占。`,
               updatedAt: Date.now(),
             })),
           );
@@ -1762,6 +1967,7 @@ export const useStudioStore = create<StudioState>((set, get) => {
                 batchId: batch.batchId,
                 remoteJobId: job?.jobId,
                 upstreamId: job?.upstreamId,
+                mergeJobId: job?.mergeJobId,
                 reservations: job?.reservations ?? [],
                 status: "running",
                 progress: 55,
@@ -1787,7 +1993,7 @@ export const useStudioStore = create<StudioState>((set, get) => {
       await get().refreshGatewayAndRuns();
 
       if (queryFailedCount > 0) {
-        get().pushToast("error", `有 ${queryFailedCount} 笔核对请求失败，状态保持待核对，请稍后重试。`);
+        get().pushToast("warning", `原账本暂不可达或实例不匹配：已保留 ${queryFailedCount} 笔待核对，切勿换键重发。`);
       } else if (recoveredCompleted > 0) {
         get().pushToast(
           "success",
@@ -1796,7 +2002,7 @@ export const useStudioStore = create<StudioState>((set, get) => {
       } else if (recoveredRunning > 0) {
         get().pushToast("info", `核对确认 ${recoveredRunning} 笔原批次仍在处理中，已自动接续轮询。`);
       } else if (confirmedNotAccepted > 0 && includeUnknown) {
-        get().pushToast("info", `经核对有 ${confirmedNotAccepted} 笔未进入网关受理记录（未扣费）。`);
+        get().pushToast("info", `经原账本核对有 ${confirmedNotAccepted} 笔确未受理（未扣费）。`);
       }
     },
 

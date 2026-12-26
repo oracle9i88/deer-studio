@@ -24,6 +24,7 @@ import {
   Square,
   Trash2,
 } from "lucide-react";
+import { deriveNodeEnhanceStatus } from "@/lib/enhanceStatus";
 import { useStudioStore } from "@/store/useStudioStore";
 
 export const StoryboardView: React.FC = () => {
@@ -158,22 +159,19 @@ export const StoryboardView: React.FC = () => {
                   e.target === node.id &&
                   (e.targetHandle === "firstFrame" || e.targetHandle === "lastFrame"),
               );
-              const hasEnhanceRsv = Boolean(
-                run && (run.op === "enhance" || run.reservations.some((r) => r.feeKind === "enhance")),
-              );
-              const enhanceFailed = Boolean(
-                hasEnhanceRsv &&
-                  run?.artifactIds.orig &&
-                  !run?.artifactIds.enhanced &&
-                  (run.reservations.some((r) => r.feeKind === "enhance" && r.phase === "released") ||
-                    run.error?.includes("精修")),
-              );
-              const isPendingRun = Boolean(
-                run && (run.status === "unknown" || run.status === "submitting" || run.status === "running"),
-              );
-              const canCompare = Boolean(
-                node.enhancedPreviewUrl || (run?.artifactIds.orig && run?.artifactIds.enhanced),
-              );
+              const enhStatus = deriveNodeEnhanceStatus({
+                node,
+                runs,
+                projectId: graph.projectId,
+              });
+              const enhanceFailed = enhStatus.state === "failed";
+              const isPendingRun =
+                enhStatus.state === "pending_unknown" || enhStatus.state === "running";
+              const canCompare =
+                enhStatus.state === "completed" ||
+                enhStatus.state === "sample_demo" ||
+                enhStatus.state === "running" ||
+                enhStatus.state === "unrequested";
 
               return (
                 <div
@@ -263,11 +261,25 @@ export const StoryboardView: React.FC = () => {
                             openABCompare(node.id);
                           }}
                           className={`flex items-center gap-1 text-[13px] hover:underline cursor-pointer ${
-                            enhanceFailed ? "text-[#df9e42]" : "text-[#3ca374]"
+                            enhanceFailed
+                              ? "text-[#df9e42]"
+                              : enhStatus.state === "running"
+                                ? "text-[#a7ccf2]"
+                                : "text-[#3ca374]"
                           }`}
                         >
                           <Columns2 className="w-3.5 h-3.5" />
-                          <span>{enhanceFailed ? "查看原片/重试" : "A/B 对比"}</span>
+                          <span>
+                            {enhanceFailed
+                              ? "查看原片/重试"
+                              : enhStatus.state === "running"
+                                ? "精修中"
+                                : enhStatus.state === "unrequested"
+                                  ? "查看原片/精修"
+                                  : enhStatus.state === "sample_demo"
+                                    ? "示例对比"
+                                    : "A/B 对比"}
+                          </span>
                         </button>
                       )}
                     </div>

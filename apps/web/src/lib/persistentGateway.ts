@@ -137,6 +137,13 @@ export async function getOrCreateExecutionIntent(params: {
 }
 
 export const persistentGateway = {
+  async getInstanceId(): Promise<string> {
+    return withGatewayTx(async (gw) => ({
+      result: gw.instanceId,
+      mutate: false,
+    }));
+  },
+
   async getTenantUsage(tenantId: string) {
     return withGatewayTx(async (gw) => ({
       result: gw.getTenantUsage(tenantId),

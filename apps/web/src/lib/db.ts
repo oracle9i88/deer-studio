@@ -21,6 +21,11 @@ export interface StoredRunRow extends NodeRun {
   baseInputDigest?: string;
   /** Preserved original artifactId when op === "enhance". */
   sourceArtifactId?: string;
+  /** Traceable merge_jobs ID when op === "merge" or master+enhance. */
+  mergeJobId?: string;
+  /** Codex P0-1: Authoritative ledger environment & persistent instance ID that owns this order. */
+  ledgerEnv?: "sqlite-bff" | "local-demo";
+  ledgerInstanceId?: string;
 }
 
 export interface StoredArtifactRow {
@@ -52,12 +57,19 @@ export interface StoredExecutionIntentRow {
   createdAt: number;
 }
 
+export interface StoredMetaRow {
+  key: string;
+  value: unknown;
+  updatedAt: number;
+}
+
 class DeerStudioDB extends Dexie {
   projects!: Table<StoredProjectRow, string>;
   runs!: Table<StoredRunRow, string>;
   artifacts!: Table<StoredArtifactRow, string>;
   gatewayState!: Table<StoredGatewayStateRow, string>;
   executionIntents!: Table<StoredExecutionIntentRow, string>;
+  meta!: Table<StoredMetaRow, string>;
 
   constructor() {
     super("deer_studio_local_v2");
@@ -67,6 +79,14 @@ class DeerStudioDB extends Dexie {
       artifacts: "artifactId, tenantId, updatedAt",
       gatewayState: "id",
       executionIntents: "intentKey, tenantId, projectId, createdAt",
+    });
+    this.version(2).stores({
+      projects: "projectId, tenantId, updatedAt",
+      runs: "runId, tenantId, projectId, nodeId, idempotencyKey, status, updatedAt",
+      artifacts: "artifactId, tenantId, updatedAt",
+      gatewayState: "id",
+      executionIntents: "intentKey, tenantId, projectId, createdAt",
+      meta: "key, updatedAt",
     });
   }
 }

@@ -1,12 +1,13 @@
 import React, { useState } from "react";
 import type { EnhanceMode, MasterNodeConfig } from "@deer-studio/core";
 import { Columns2, Scissors } from "lucide-react";
+import { deriveNodeEnhanceStatus } from "@/lib/enhanceStatus";
 import { useStudioStore } from "@/store/useStudioStore";
 import { DirectorSidebar } from "./DirectorSidebar";
 
 /**
- * Dedicated Mobile Tab 4 ("精修与账单"): puts real clip enhancement, A/B compare,
- * and master merge controls upfront, with the ledger/debug drawer cleanly accessible as a sub-tab.
+ * Dedicated Mobile Tab 4 ("精修与账单"): uses the exact same `deriveNodeEnhanceStatus`
+ * source of truth as `ABComparatorModal` (fixes Codex P2 mobile/detail mismatch!).
  */
 export const MobileMasterView: React.FC = () => {
   const { graph, runs, updateNodeConfig, requestQuoteForNodes, openABCompare } = useStudioStore();
@@ -51,7 +52,7 @@ export const MobileMasterView: React.FC = () => {
                 SeedVR2-7B-Sharp 母带精修与合片
               </h2>
               <p className="text-[13px] text-[#98a8a0]">
-                当前时间线共 {graph.timeline.clips.length} 段。精修与合片保留不可变原片，按叠化后输出成片时长独立计费。
+                当前时间线共 {graph.timeline.clips.length} 段。精修与合片保留不可变原片，按叠化后输出成片时长独立计费（离线联调输出标注样片预览）。
               </p>
               <label className="block space-y-1">
                 <span className="text-[13px] text-[#98a8a0]">选择精修规格</span>
@@ -93,27 +94,19 @@ export const MobileMasterView: React.FC = () => {
           <div className="space-y-2.5">
             <h3 className="text-[14px] font-semibold text-[#f1f4f2]">单段视频原片与精修对比</h3>
             {videoNodes.map((v) => {
-              const run = v.activeRunId
-                ? runs.find((r) => r.runId === v.activeRunId)
-                : runs.find((r) => r.nodeId === v.id && r.projectId === graph.projectId);
-              const hasEnhRsv = Boolean(
-                run && (run.op === "enhance" || run.reservations.some((r) => r.feeKind === "enhance")),
-              );
-              const enhFailed = Boolean(
-                hasEnhRsv &&
-                  run?.artifactIds.orig &&
-                  !run?.artifactIds.enhanced &&
-                  (run.reservations.some((r) => r.feeKind === "enhance" && r.phase === "released") ||
-                    run.error?.includes("精修")),
-              );
-              const statusDesc =
-                run?.artifactIds.enhanced || v.enhancedPreviewUrl
-                  ? "已完成原片 + 精修双产物"
-                  : enhFailed
-                    ? "原片已保留，精修失败（可单独重试）"
-                    : run?.artifactIds.orig
-                      ? "未开启精修（当前仅原片）"
-                      : "未生成（可查看示例）";
+              const info = deriveNodeEnhanceStatus({
+                node: v,
+                runs,
+                projectId: graph.projectId,
+              });
+              const toneClass =
+                info.state === "running"
+                  ? "text-[#a7ccf2]"
+                  : info.state === "failed" || info.state === "pending_unknown"
+                    ? "text-[#df9e42]"
+                    : info.state === "completed"
+                      ? "text-[#3ca374]"
+                      : "text-[#98a8a0]";
               return (
                 <div
                   key={v.id}
@@ -121,14 +114,14 @@ export const MobileMasterView: React.FC = () => {
                 >
                   <div className="min-w-0">
                     <div className="text-[14px] font-medium text-[#f1f4f2] truncate">{v.title}</div>
-                    <div className="text-[12px] text-[#98a8a0]">{statusDesc}</div>
+                    <div className={`text-[12px] ${toneClass}`}>{info.shortLabel}</div>
                   </div>
                   <button
                     type="button"
                     onClick={() => openABCompare(v.id)}
                     className="px-3 py-1.5 rounded-md bg-[#19201d] border border-[#34433c] text-[13px] text-[#f1f4f2] shrink-0 cursor-pointer"
                   >
-                    打开对比
+                    {info.state === "sample_demo" ? "查看示例" : "打开对比"}
                   </button>
                 </div>
               );

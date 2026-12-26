@@ -28,12 +28,18 @@ export const TopBar: React.FC = () => {
     createBlankProject,
     cloneDemoProject,
     reconcilePendingRuns,
+    reconnectLedger,
     h3Verified,
     backendMode,
+    usageStaleAt,
+    usageUnavailable,
   } = useStudioStore();
 
   const [projectMenuOpen, setProjectMenuOpen] = useState(false);
   const unknownCount = runs.filter((r) => r.status === "unknown").length;
+  const staleTimeLabel = usageStaleAt
+    ? new Date(usageStaleAt).toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit" })
+    : null;
 
   return (
     <div className="shrink-0">
@@ -182,14 +188,22 @@ export const TopBar: React.FC = () => {
             title="引擎配置与租户切换（密钥仅存内存）"
           >
             <span className="tabular-nums font-medium text-[#df9e42]">
-              {usage.availableUnitsDisplay} 支
+              {backendMode === "bff-unreachable"
+                ? usageUnavailable
+                  ? "余额暂不可用"
+                  : `上次 ${usage.availableUnitsDisplay} 支`
+                : `${usage.availableUnitsDisplay} 支`}
             </span>
             <span className="hidden lg:inline text-[#98a8a0]">
-              {h3Verified
-                ? "H3 已载入"
-                : backendMode === "sqlite-bff"
-                  ? "SQLite BFF"
-                  : "本地模拟"}
+              {backendMode === "bff-unreachable"
+                ? staleTimeLabel
+                  ? `账本离线 (${staleTimeLabel})`
+                  : "账本离线"
+                : h3Verified
+                  ? "H3 已载入"
+                  : backendMode === "sqlite-bff"
+                    ? "SQLite BFF"
+                    : "本地演示"}
             </span>
             <SlidersHorizontal className="w-3.5 h-3.5 text-[#98a8a0]" />
           </button>
@@ -215,7 +229,29 @@ export const TopBar: React.FC = () => {
         </div>
       </header>
 
-      {/* Dedicated Full-Width Recovery Strip (Zero 360px TopBar collision!) */}
+      {/* Dedicated Full-Width Recovery / Ledger Offline Strip (Zero 360px TopBar collision!) */}
+      {backendMode === "bff-unreachable" && unknownCount === 0 && (
+        <div
+          role="status"
+          className="bg-[#231910] border-b border-[#df9e42]/45 px-3 sm:px-5 py-2 flex flex-wrap items-center justify-between gap-2 text-[13px]"
+        >
+          <div className="flex items-center gap-2 text-[#f6c478] min-w-0">
+            <AlertTriangle className="w-4 h-4 shrink-0 text-[#df9e42]" />
+            <span>
+              原 SQLite 账本暂不可达（离线编辑不受影响，已阻止切回本地演示账本以防误判）
+            </span>
+          </div>
+          <button
+            type="button"
+            onClick={() => void reconnectLedger()}
+            className="flex items-center gap-1.5 px-3 py-1 rounded-md bg-[#df9e42] text-[#0b0e0d] font-semibold hover:bg-[#eab05c] transition-colors duration-150 cursor-pointer shrink-0"
+          >
+            <RefreshCw className="w-3.5 h-3.5" />
+            <span>重连原账本</span>
+          </button>
+        </div>
+      )}
+
       {unknownCount > 0 && (
         <div
           role="status"
@@ -224,7 +260,9 @@ export const TopBar: React.FC = () => {
           <div className="flex items-center gap-2 text-[#f6c478] min-w-0">
             <AlertTriangle className="w-4 h-4 shrink-0 text-[#df9e42]" />
             <span className="tabular-nums">
-              存在 {unknownCount} 条待核对任务（网关可能已受理，严禁换键重发）
+              {backendMode === "bff-unreachable"
+                ? `原账本暂不可达，保留 ${unknownCount} 条待核对任务（严禁换键重发）`
+                : `存在 ${unknownCount} 条待核对任务（网关可能已受理，严禁换键重发）`}
             </span>
           </div>
           <button

@@ -1,6 +1,12 @@
 import { describe, expect, test } from "bun:test";
 import { createDemoClayStoryboard, sha256Hex, validateAndApplyPlanOps } from "@deer-studio/core";
 import { makeContentAddressedAssetId } from "../src/lib/assetStore";
+import type { StoredRunRow } from "../src/lib/db";
+import { deriveNodeEnhanceStatus } from "../src/lib/enhanceStatus";
+import {
+  evaluateLedgerAffinityForReconcile,
+  resolveModeWhenHealthFails,
+} from "../src/lib/ledgerAffinity";
 import { applySemanticUndoDelta, computeProposalUndoDelta } from "../src/lib/projectTx";
 
 describe("Deer Studio Web Invariants (Content-Addressed Assets & Semantic Proposal Undo)", () => {
@@ -78,5 +84,146 @@ describe("Deer Studio Web Invariants (Content-Addressed Assets & Semantic Propos
     expect(g4.timeline.clips).toHaveLength(4); // Manual 4th clip preserved!
     expect(g4.timeline.clips.some((c) => c.clipId === "clip_manual_4th")).toBe(true);
     expect(g4.timeline.audioTrack?.trackId).toBe("aud_manual_1"); // Manual audio preserved!
+  });
+
+  test("Codex P2: Shared enhance status helper cleanly separates sample_demo, running, failed, pending_unknown, unrequested, and completed", () => {
+    const g = createDemoClayStoryboard(1_700_000_000_000, "p2");
+    const vid2 = g.nodes.find((n) => n.kind === "video" && n.enhancedPreviewUrl)!;
+    const vid1 = g.nodes.find((n) => n.kind === "video" && !n.enhancedPreviewUrl)!;
+
+    // 1. Fresh project (0 runs): vid2 with demo previewUrl + enhancedPreviewUrl MUST be `sample_demo`, NEVER `completed`!
+    const freshV2 = deriveNodeEnhanceStatus({ node: vid2, runs: [], projectId: g.projectId });
+    expect(freshV2.state).toBe("sample_demo");
+    expect(freshV2.shortLabel).toContain("示例");
+
+    // 2. Real failed enhance followed by an active running standalone enhance retry:
+    //    MUST report `running` (NEVER stale `failed`!) while keeping original artifactId visible!
+    const failedRun: StoredRunRow = {
+      runId: "run_failed_1",
+      projectId: g.projectId,
+      nodeId: vid2.id,
+      nodeAlias: vid2.alias,
+      op: "video",
+      intentId: "intent_1",
+      idempotencyKey: "idem_1",
+      tenantId: "tenant_alpha",
+      inputDigest: "d1",
+      inputRevision: 1,
+      resolvedRoute: "omni",
+      resolvedModel: "minimax-h3-omni",
+      quotedWeightedMs: 37_500,
+      reservations: [
+        { reservationId: "r1", feeKind: "video_base", weightedMs: 30_000, phase: "settled" },
+        { reservationId: "r2", feeKind: "enhance", weightedMs: 7_500, phase: "released" },
+      ],
+      status: "succeeded",
+      progress: 100,
+      artifactIds: { orig: "art_orig_5s_v2" },
+      error: "原片生成成功并已保留；精修阶段失败，精修费用已单独释放退回。",
+      createdAt: 1000,
+      updatedAt: 1000,
+    };
+    vid2.activeRunId = failedRun.runId;
+    vid2.enhancedPreviewUrl = undefined;
+
+    const failedState = deriveNodeEnhanceStatus({ node: vid2, runs: [failedRun], projectId: g.projectId });
+    expect(failedState.state).toBe("failed");
+    expect(failedState.origArtifactId).toBe("art_orig_5s_v2");
+
+    const runningRetry: StoredRunRow = {
+      ...failedRun,
+      runId: "run_retry_2",
+      op: "enhance",
+      intentId: "intent_2",
+      idempotencyKey: "idem_2",
+      quotedWeightedMs: 7_500,
+      reservations: [{ reservationId: "r3", feeKind: "enhance", weightedMs: 7_500, phase: "reserved" }],
+      status: "running",
+      progress: 45,
+      artifactIds: { orig: "art_orig_5s_v2" },
+      error: undefined,
+      createdAt: 2000,
+      updatedAt: 2000,
+    };
+    const runningState = deriveNodeEnhanceStatus({
+      node: vid2,
+      runs: [failedRun, runningRetry],
+      projectId: g.projectId,
+    });
+    expect(runningState.state).toBe("running");
+    expect(runningState.origArtifactId).toBe("art_orig_5s_v2");
+    expect(runningState.shortLabel).toContain("处理中");
+
+    // 3. Unrequested enhance (vid1 succeeded with orig only) -> `unrequested`, NEVER `failed`!
+    const origOnlyRun: StoredRunRow = {
+      ...failedRun,
+      runId: "run_v1_orig",
+      nodeId: vid1.id,
+      nodeAlias: vid1.alias,
+      reservations: [{ reservationId: "r4", feeKind: "video_base", weightedMs: 30_000, phase: "settled" }],
+      artifactIds: { orig: "art_orig_v1" },
+      error: undefined,
+    };
+    vid1.activeRunId = origOnlyRun.runId;
+    const unreqState = deriveNodeEnhanceStatus({ node: vid1, runs: [origOnlyRun], projectId: g.projectId });
+    expect(unreqState.state).toBe("unrequested");
+  });
+
+  test("Codex P0-1: Strict ledger affinity blocks silent fallback to local-demo and rejects reconciliation from wrong/unreachable/unknown ledgers", () => {
+    // 1. Health failure AFTER BFF was used or with BFF-bound runs MUST enter `bff-unreachable`, NEVER `local-demo`!
+    expect(resolveModeWhenHealthFails({ hasPreviousBffMeta: true, hasBffBoundRuns: false })).toBe(
+      "bff-unreachable",
+    );
+    expect(resolveModeWhenHealthFails({ hasPreviousBffMeta: false, hasBffBoundRuns: true })).toBe(
+      "bff-unreachable",
+    );
+    expect(resolveModeWhenHealthFails({ hasPreviousBffMeta: false, hasBffBoundRuns: false })).toBe(
+      "local-demo",
+    );
+
+    // 2. Missing origin metadata (legacy row without ledgerInstanceId) MUST be refused (keep unknown)!
+    const legacyRefused = evaluateLedgerAffinityForReconcile({
+      activeMode: "sqlite-bff",
+      activeLedgerInstanceId: "bff_ledger_1",
+      expectedLedgerEnv: undefined,
+      expectedLedgerInstanceId: undefined,
+    });
+    expect(legacyRefused.allowed).toBe(false);
+
+    // 3. BFF unreachable -> refused (NEVER let local-demo claim "未扣费"!)
+    const offlineRefused = evaluateLedgerAffinityForReconcile({
+      activeMode: "bff-unreachable",
+      activeLedgerInstanceId: null,
+      expectedLedgerEnv: "sqlite-bff",
+      expectedLedgerInstanceId: "bff_ledger_1",
+    });
+    expect(offlineRefused.allowed).toBe(false);
+
+    // 4. Local-demo active while order belongs to SQLite BFF -> refused!
+    const crossEnvRefused = evaluateLedgerAffinityForReconcile({
+      activeMode: "local-demo",
+      activeLedgerInstanceId: "demo_ledger_1",
+      expectedLedgerEnv: "sqlite-bff",
+      expectedLedgerInstanceId: "bff_ledger_1",
+    });
+    expect(crossEnvRefused.allowed).toBe(false);
+
+    // 5. Different SQLite DB file (different ledgerInstanceId) -> refused!
+    const differentDbRefused = evaluateLedgerAffinityForReconcile({
+      activeMode: "sqlite-bff",
+      activeLedgerInstanceId: "bff_ledger_NEW_EMPTY",
+      expectedLedgerEnv: "sqlite-bff",
+      expectedLedgerInstanceId: "bff_ledger_ORIGINAL",
+    });
+    expect(differentDbRefused.allowed).toBe(false);
+
+    // 6. Exact same `(sqlite-bff, bff_ledger_ORIGINAL)` -> allowed!
+    const exactMatch = evaluateLedgerAffinityForReconcile({
+      activeMode: "sqlite-bff",
+      activeLedgerInstanceId: "bff_ledger_ORIGINAL",
+      expectedLedgerEnv: "sqlite-bff",
+      expectedLedgerInstanceId: "bff_ledger_ORIGINAL",
+    });
+    expect(exactMatch).toEqual({ allowed: true, target: "sqlite-bff" });
   });
 });
