@@ -10,3 +10,15 @@ apps/bff/data/
 *.sqlite
 *.sqlite-wal
 *.sqlite-shm
+
+# Android build outputs & signing secrets (NEVER commit!)
+apps/web/android/local.properties
+apps/web/android/signing.properties
+apps/web/android/.gradle/
+apps/web/android/build/
+apps/web/android/app/build/
+apps/web/android/capacitor-cordova-android-plugins/build/
+*.jks
+*.keystore
+*.apk
+*.aab
