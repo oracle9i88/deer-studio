@@ -29,6 +29,7 @@ export const TopBar: React.FC = () => {
     cloneDemoProject,
     reconcilePendingRuns,
     h3Verified,
+    backendMode,
   } = useStudioStore();
 
   const [projectMenuOpen, setProjectMenuOpen] = useState(false);
@@ -184,7 +185,11 @@ export const TopBar: React.FC = () => {
               {usage.availableUnitsDisplay} 支
             </span>
             <span className="hidden lg:inline text-[#98a8a0]">
-              {h3Verified ? "H3 已载入" : "模拟模式"}
+              {h3Verified
+                ? "H3 已载入"
+                : backendMode === "sqlite-bff"
+                  ? "SQLite BFF"
+                  : "本地模拟"}
             </span>
             <SlidersHorizontal className="w-3.5 h-3.5 text-[#98a8a0]" />
           </button>

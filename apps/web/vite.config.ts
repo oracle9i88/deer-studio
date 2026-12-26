@@ -3,6 +3,8 @@ import react from "@vitejs/plugin-react";
 import tailwindcss from "@tailwindcss/vite";
 import { resolve } from "node:path";
 
+const bffTarget = process.env.DEER_BFF_ORIGIN ?? "http://127.0.0.1:8787";
+
 export default defineConfig({
   plugins: [react(), tailwindcss()],
   resolve: {
@@ -13,6 +15,22 @@ export default defineConfig({
   server: {
     host: "127.0.0.1",
     port: 5178,
+    proxy: {
+      "/api": {
+        target: bffTarget,
+        changeOrigin: false,
+      },
+    },
+  },
+  preview: {
+    host: "127.0.0.1",
+    port: 4178,
+    proxy: {
+      "/api": {
+        target: bffTarget,
+        changeOrigin: false,
+      },
+    },
   },
   build: {
     target: "es2022",

@@ -14,6 +14,7 @@ export const ApprovalModal: React.FC = () => {
     activeExecutionIntentId,
     isSubmittingApproval,
     usage,
+    backendMode,
     chaosMode,
     setChaosMode,
     requestQuoteForNodes,
@@ -128,7 +129,8 @@ export const ApprovalModal: React.FC = () => {
                       : `本次共生成 ${activeQuote.items.length} 项${escalatedCount > 0 ? `（含 ${escalatedCount} 项路由升档）` : ""}`}
                   </div>
                   <div className="text-[13px] text-[#98a8a0]">
-                    有效期至 {expiresStr} · 当前可用 {usage.availableUnitsDisplay} 支
+                    {backendMode === "sqlite-bff" ? "SQLite BFF 实时报价" : "本地模拟报价"} · 有效期至{" "}
+                    {expiresStr} · 当前可用 {usage.availableUnitsDisplay} 支
                   </div>
                 </div>
                 <div className="text-right shrink-0">

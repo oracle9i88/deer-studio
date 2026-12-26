@@ -34,10 +34,12 @@ import {
 } from "@/lib/assetStore";
 import { studioDb, type StoredRunRow } from "@/lib/db";
 import {
-  getOrCreateExecutionIntent,
-  persistentGateway,
-  subscribeGatewaySync,
-} from "@/lib/persistentGateway";
+  detectGatewayTransport,
+  studioGateway,
+  subscribeStudioGatewaySync,
+  type GatewayTransportMode,
+} from "@/lib/gatewayClient";
+import { getOrCreateExecutionIntent } from "@/lib/persistentGateway";
 import {
   applySemanticUndoDelta,
   commitProjectMutation,
@@ -84,6 +86,7 @@ export interface TenantUsageSnapshot {
 export interface StudioState {
   // Memory-only credentials & session epoch (NEVER written to localStorage!)
   tenantId: string;
+  backendMode: GatewayTransportMode;
   sessionEpoch: number;
   h3KeyMemory: string;
   llmKeyMemory: string;
@@ -410,7 +413,7 @@ async function applyBatchOutcomesToProject(params: {
 
 export const useStudioStore = create<StudioState>((set, get) => {
   // Listen for cross-tab gateway updates so Tab B reflects Tab A's balance & batches immediately!
-  subscribeGatewaySync(() => {
+  subscribeStudioGatewaySync(() => {
     void get().refreshGatewayAndRuns();
   });
   // Listen for cross-tab project mutations so Tab B stays in sync with Tab A's edits (zero lost edits!)
@@ -425,7 +428,7 @@ export const useStudioStore = create<StudioState>((set, get) => {
     if (pollTimers.has(batchId)) return;
     const t = setTimeout(async () => {
       pollTimers.delete(batchId);
-      const batch = await persistentGateway.getBatch(tenantId, batchId);
+      const batch = await studioGateway.getBatch(tenantId, batchId);
       if (!batch) return;
       const localRuns = (await studioDb.runs.where("projectId").equals(projectId).toArray()).filter(
         (r) => r.tenantId === tenantId && (r.batchId === batchId || r.idempotencyKey === batch.idempotencyKey),
@@ -472,6 +475,7 @@ export const useStudioStore = create<StudioState>((set, get) => {
 
   return {
     tenantId: "tenant_alpha",
+    backendMode: "local-indexeddb",
     sessionEpoch: 1,
     h3KeyMemory: "",
     llmKeyMemory: "",
@@ -511,8 +515,8 @@ export const useStudioStore = create<StudioState>((set, get) => {
     refreshGatewayAndRuns: async () => {
       const { tenantId, graph } = get();
       const [usage, ledger, storedProj, allRuns] = await Promise.all([
-        persistentGateway.getTenantUsage(tenantId),
-        persistentGateway.getLedger(tenantId),
+        studioGateway.getTenantUsage(tenantId),
+        studioGateway.getLedger(tenantId),
         studioDb.projects.get(graph.projectId),
         studioDb.runs.where("tenantId").equals(tenantId).reverse().sortBy("createdAt"),
       ]);
@@ -528,6 +532,7 @@ export const useStudioStore = create<StudioState>((set, get) => {
     },
 
     hydrate: async () => {
+      const backendMode = await detectGatewayTransport();
       const { tenantId } = get();
       const rows = await studioDb.projects.where("tenantId").equals(tenantId).reverse().sortBy("updatedAt");
       let activeGraph: CanvasGraph;
@@ -539,13 +544,14 @@ export const useStudioStore = create<StudioState>((set, get) => {
       }
       const allRows = await studioDb.projects.where("tenantId").equals(tenantId).reverse().sortBy("updatedAt");
       const [usage, ledger, allRuns, resolvedAssetUrls] = await Promise.all([
-        persistentGateway.getTenantUsage(tenantId),
-        persistentGateway.getLedger(tenantId),
+        studioGateway.getTenantUsage(tenantId),
+        studioGateway.getLedger(tenantId),
         studioDb.runs.where("tenantId").equals(tenantId).reverse().sortBy("createdAt"),
         resolveGraphAssetUrls(tenantId, activeGraph),
       ]);
 
       set({
+        backendMode,
         projects: allRows.map((r) => ({ projectId: r.projectId, title: r.title, updatedAt: r.updatedAt })),
         graph: activeGraph,
         resolvedAssetUrls,
@@ -1442,7 +1448,7 @@ export const useStudioStore = create<StudioState>((set, get) => {
           )
         : undefined;
 
-      const qRes = await persistentGateway.createQuote({
+      const qRes = await studioGateway.createQuote({
         graph,
         nodeIds: cleanNodeIds,
         tenantId,
@@ -1551,8 +1557,8 @@ export const useStudioStore = create<StudioState>((set, get) => {
         }
         await studioDb.runs.bulkPut(pendingRows);
 
-        // 2. Single transactional Approve + Submit backed by navigator.locks + persistent gateway!
-        const res = await persistentGateway.approveAndSubmitBatch({
+        // 2. Single transactional Approve + Submit routed to local SQLite BFF (or IndexedDB fallback)!
+        const res = await studioGateway.approveAndSubmitBatch({
           graph,
           quoteId: activeQuote.quoteId,
           quoteToken: activeQuote.quoteToken,
@@ -1710,7 +1716,7 @@ export const useStudioStore = create<StudioState>((set, get) => {
 
       for (const groupRows of groups.values()) {
         const first = groupRows[0]!;
-        const resolved = await persistentGateway.resolveByIdempotency({
+        const resolved = await studioGateway.resolveByIdempotency({
           tenantId,
           op: "batch",
           idempotencyKey: first.idempotencyKey,
@@ -1796,7 +1802,7 @@ export const useStudioStore = create<StudioState>((set, get) => {
 
     testCrossTenantMergeGuard: async () => {
       const { tenantId } = get();
-      const check = await persistentGateway.verifyArtifactAccess(tenantId, ["art_orig_foreign_tenant_demo"]);
+      const check = await studioGateway.verifyArtifactAccess(tenantId, ["art_orig_foreign_tenant_demo"]);
       if (!check.ok) {
         get().pushToast("success", `跨租户防串读拦截生效（${check.code}）：${check.message}`);
       }
