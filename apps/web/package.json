@@ -6,10 +6,18 @@
   "scripts": {
     "dev": "vite --host 127.0.0.1 --port 5178",
     "build": "vite build",
+    "build:beta": "VITE_DEER_APP_FLAVOR=customer-beta vite build",
+    "android:sync": "VITE_DEER_APP_FLAVOR=customer-beta vite build && bunx cap sync android",
     "preview": "vite preview --host 127.0.0.1 --port 4178",
     "typecheck": "tsc --noEmit -p tsconfig.json"
   },
   "dependencies": {
+    "@capacitor/app": "^9.0.3",
+    "@capacitor/clipboard": "^9.0.3",
+    "@capacitor/core": "^9.2.1",
+    "@capacitor/filesystem": "^9.0.0",
+    "@capacitor/share": "^9.0.3",
+    "@capacitor/status-bar": "^9.0.3",
     "@deer-studio/core": "workspace:*",
     "@xyflow/react": "^12.6.0",
     "dexie": "^4.0.11",
@@ -20,6 +28,8 @@
     "zustand": "^5.0.4"
   },
   "devDependencies": {
+    "@capacitor/android": "^9.2.1",
+    "@capacitor/cli": "^9.2.1",
     "@tailwindcss/vite": "^4.1.4",
     "@types/react": "^19.1.2",
     "@types/react-dom": "^19.1.2",

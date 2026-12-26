@@ -8,7 +8,9 @@ export const BRAND = {
   cnFallbackName: "镜次",
   workspaceId: "deer-studio",
   provisionalBundleId: "studio.deer.app.dev",
+  androidBetaAppId: "studio.deer.app.beta",
   manifestExt: ".deer.json",
   bundleExt: ".deer.zip",
-  appVersion: "0.1.0-m1a",
+  appVersion: "0.2.0-beta.1",
+  androidVersionCode: 20001,
 } as const;

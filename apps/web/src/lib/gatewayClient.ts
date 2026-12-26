@@ -9,6 +9,7 @@ import type {
   StandaloneEnhanceSpec,
   SubmitBatchError,
 } from "@deer-studio/core";
+import { isCustomerBetaMode } from "./appMode";
 import { studioDb } from "./db";
 import {
   evaluateLedgerAffinityForReconcile,
@@ -180,8 +181,23 @@ async function probeBffHealthOnce(timeoutMs = 1500): Promise<{
  * NEVER silently switching to the isolated `local-demo` IndexedDB ledger!
  */
 export async function detectGatewayTransport(): Promise<ActiveLedgerInfo> {
-  const probe = await probeBffHealthOnce(1600);
   const now = Date.now();
+
+  // Customer Beta APK / offline trial flavor NEVER probes 127.0.0.1 / /api/health!
+  // Starts immediately in isolated local-demo mode so Airplane Mode works with 0 network calls.
+  if (isCustomerBetaMode()) {
+    const demoId = await persistentGateway.getInstanceId();
+    activeLedger = {
+      mode: "local-demo",
+      env: "local-demo",
+      ledgerInstanceId: demoId,
+      lastKnownBffInstanceId: null,
+      lastReachableAt: now,
+    };
+    return { ...activeLedger };
+  }
+
+  const probe = await probeBffHealthOnce(1600);
   if (probe.ok) {
     await writeLastBffMeta(probe.ledgerInstanceId, now);
     activeLedger = {

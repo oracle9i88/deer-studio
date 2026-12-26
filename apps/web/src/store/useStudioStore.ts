@@ -105,7 +105,8 @@ export interface StudioState {
   mobileTab: MobileTab;
   selectedNodeId: string | null;
   rightTab: "director" | "inspector" | "ledger";
-  openModal: null | "engine" | "approval" | "ab" | "export" | "feedback";
+  openModal: null | "engine" | "approval" | "ab" | "export" | "feedback" | "about-beta" | "player";
+  mobileInspectorOpen: boolean;
   abTargetNodeId: string | null;
   abIsDemoFallback: boolean;
 
@@ -158,6 +159,8 @@ export interface StudioState {
   selectNode: (nodeId: string | null) => void;
   setRightTab: (tab: "director" | "inspector" | "ledger") => void;
   setOpenModal: (modal: StudioState["openModal"]) => void;
+  setMobileInspectorOpen: (open: boolean) => void;
+  openNodeEditor: (nodeId: string) => void;
   openABCompare: (nodeId: string, demoSample?: boolean) => void;
   setChaosMode: (mode: ChaosMode) => void;
   pushToast: (tone: ToastNotice["tone"], text: string) => void;
@@ -545,6 +548,7 @@ export const useStudioStore = create<StudioState>((set, get) => {
     selectedNodeId: null,
     rightTab: "director",
     openModal: null,
+    mobileInspectorOpen: false,
     abTargetNodeId: null,
     abIsDemoFallback: false,
 
@@ -662,6 +666,7 @@ export const useStudioStore = create<StudioState>((set, get) => {
         h3Verified: false,
         llmVerified: false,
         openModal: null,
+        mobileInspectorOpen: false,
         abTargetNodeId: null,
         activeQuote: null,
         activeQuoteError: null,
@@ -725,6 +730,13 @@ export const useStudioStore = create<StudioState>((set, get) => {
       })),
     setRightTab: (tab) => set({ rightTab: tab }),
     setOpenModal: (modal) => set({ openModal: modal }),
+    setMobileInspectorOpen: (open) => set({ mobileInspectorOpen: open }),
+    openNodeEditor: (nodeId) =>
+      set({
+        selectedNodeId: nodeId,
+        rightTab: "inspector",
+        mobileInspectorOpen: true,
+      }),
     openABCompare: (nodeId, demoSample = false) =>
       set({ abTargetNodeId: nodeId, abIsDemoFallback: demoSample, openModal: "ab" }),
     setChaosMode: (mode) => set({ chaosMode: mode }),

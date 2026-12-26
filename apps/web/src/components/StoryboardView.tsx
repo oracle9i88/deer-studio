@@ -10,12 +10,15 @@ import {
 } from "@deer-studio/core";
 import {
   AlertTriangle,
+  Archive,
   CheckSquare,
   Columns2,
   Copy,
+  Edit3,
   Film,
   Grid2x2,
   Layers,
+  Minus,
   Music,
   Play,
   Plus,
@@ -24,6 +27,7 @@ import {
   Square,
   Trash2,
 } from "lucide-react";
+import { isCustomerBetaMode } from "@/lib/appMode";
 import { deriveNodeEnhanceStatus } from "@/lib/enhanceStatus";
 import { useStudioStore } from "@/store/useStudioStore";
 
@@ -35,6 +39,8 @@ export const StoryboardView: React.FC = () => {
     selectedNodeId,
     lastCreatedBatchNodeIds,
     selectNode,
+    openNodeEditor,
+    setOpenModal,
     toggleGridCell,
     expandGridNode,
     createVideoSeriesFromKeyframes,
@@ -50,6 +56,7 @@ export const StoryboardView: React.FC = () => {
   } = useStudioStore();
 
   const imgSrc = (raw?: string) => (raw && resolvedAssetUrls[raw]) || raw;
+  const customerBeta = isCustomerBetaMode();
 
   const scriptNodes = graph.nodes.filter((n) => n.kind === "script");
   const cameraNodes = graph.nodes.filter((n) => n.kind === "camera");
@@ -79,15 +86,54 @@ export const StoryboardView: React.FC = () => {
 
   return (
     <div className="h-full overflow-y-auto px-3.5 md:px-6 py-4 md:py-5 space-y-6 md:space-y-8 max-w-[1160px] mx-auto pb-28 md:pb-10">
+      {/* Customer Beta First-Screen Action Strip: Play Preview + Edit + Save Bundle (zero dev/quota jargon) */}
+      {customerBeta && (
+        <section className="p-3.5 sm:p-4 rounded-xl bg-[#121a17] border border-[#2c4237] flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div className="space-y-1 min-w-0">
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="text-[14px] font-semibold text-[#f1f4f2]">
+                内置样片分镜试用 · 全程离线不扣费
+              </span>
+              <span className="text-[12px] text-[#7ee8ba] tabular-nums">
+                当前时间线 {graph.timeline.clips.length} 段 · {totalTimelineSec.toFixed(1)}s
+              </span>
+            </div>
+            <p className="text-[12px] sm:text-[13px] text-[#98a8a0]">
+              点任意镜头改描述、在下方裁短或复用片段，立即点击播放预览节奏；改文字仅更新描述，样片画面保持示例。
+            </p>
+          </div>
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={() => setOpenModal("player")}
+              className="flex-1 sm:flex-initial flex items-center justify-center gap-1.5 px-4 py-2 rounded-lg bg-[#df9e42] text-[#0b0e0d] text-[13px] font-semibold hover:bg-[#eab05c] cursor-pointer"
+            >
+              <Play className="w-4 h-4" />
+              <span>播放分镜预览</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setOpenModal("export")}
+              className="flex-1 sm:flex-initial flex items-center justify-center gap-1.5 px-3.5 py-2 rounded-lg bg-[#19201d] border border-[#34433c] text-[#f1f4f2] text-[13px] font-medium hover:bg-[#222c27] cursor-pointer"
+            >
+              <Archive className="w-4 h-4 text-[#df9e42]" />
+              <span>保存工程包</span>
+            </button>
+          </div>
+        </section>
+      )}
+
       {/* Stage 1 (Visual First for Mobile!): Video Shots & Keyframes preview right at top */}
       {videoNodes.length > 0 && (
         <section className="space-y-3">
           <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#242f2a] pb-2.5">
             <h2 className="text-[16px] font-semibold text-[#f1f4f2]">
-              MiniMax-H3 视频镜头（{videoNodes.length} 段）
+              {customerBeta
+                ? `分镜镜头（${videoNodes.length} 段 · 点击编辑描述）`
+                : `MiniMax-H3 视频镜头（${videoNodes.length} 段）`}
             </h2>
             <div className="flex flex-wrap items-center gap-2">
-              {failedVideoIds.length > 0 && (
+              {!customerBeta && failedVideoIds.length > 0 && (
                 <button
                   type="button"
                   onClick={() => void requestQuoteForNodes(failedVideoIds, true)}
@@ -100,14 +146,16 @@ export const StoryboardView: React.FC = () => {
 
               {activeNewBatchIds.length > 0 && (
                 <>
-                  <button
-                    type="button"
-                    onClick={() => void requestQuoteForNodes(activeNewBatchIds)}
-                    className="flex items-center gap-1.5 px-3 py-1.5 rounded-md bg-[#df9e42] text-[#0b0e0d] text-[13px] font-semibold hover:bg-[#eab05c] cursor-pointer"
-                  >
-                    <Play className="w-3.5 h-3.5" />
-                    <span>询价本次新建（{activeNewBatchIds.length} 段）</span>
-                  </button>
+                  {!customerBeta && (
+                    <button
+                      type="button"
+                      onClick={() => void requestQuoteForNodes(activeNewBatchIds)}
+                      className="flex items-center gap-1.5 px-3 py-1.5 rounded-md bg-[#df9e42] text-[#0b0e0d] text-[13px] font-semibold hover:bg-[#eab05c] cursor-pointer"
+                    >
+                      <Play className="w-3.5 h-3.5" />
+                      <span>询价本次新建（{activeNewBatchIds.length} 段）</span>
+                    </button>
+                  )}
                   <button
                     type="button"
                     onClick={() => syncVideoNodesToTimeline(activeNewBatchIds, "append")}
@@ -125,27 +173,38 @@ export const StoryboardView: React.FC = () => {
                 </>
               )}
 
-              <button
-                type="button"
-                onClick={() =>
-                  void requestQuoteForNodes(
-                    videoNodes.map((n) => n.id),
-                    activeNewBatchIds.length > 0 || failedVideoIds.length > 0,
-                  )
-                }
-                className={`flex items-center gap-1.5 px-3 py-1.5 rounded-md text-[13px] font-semibold transition-colors duration-150 cursor-pointer ${
-                  failedVideoIds.length === 0 && activeNewBatchIds.length === 0
-                    ? "bg-[#df9e42] text-[#0b0e0d] hover:bg-[#eab05c]"
-                    : "bg-[#19201d] border border-[#34433c] text-[#f1f4f2] hover:bg-[#212a26]"
-                }`}
-              >
-                <Play className="w-3.5 h-3.5" />
-                <span>
-                  {activeNewBatchIds.length > 0 || failedVideoIds.length > 0
-                    ? `全部重做（${videoNodes.length} 段）`
-                    : "整批询价并审批出片"}
-                </span>
-              </button>
+              {customerBeta ? (
+                <button
+                  type="button"
+                  onClick={() => setOpenModal("player")}
+                  className="flex items-center gap-1.5 px-3 py-1.5 rounded-md bg-[#19201d] border border-[#34433c] text-[#f1f4f2] text-[13px] font-medium hover:bg-[#222c27] cursor-pointer"
+                >
+                  <Play className="w-3.5 h-3.5 text-[#df9e42]" />
+                  <span>预览全片节奏 ({totalTimelineSec.toFixed(1)}s)</span>
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() =>
+                    void requestQuoteForNodes(
+                      videoNodes.map((n) => n.id),
+                      activeNewBatchIds.length > 0 || failedVideoIds.length > 0,
+                    )
+                  }
+                  className={`flex items-center gap-1.5 px-3 py-1.5 rounded-md text-[13px] font-semibold transition-colors duration-150 cursor-pointer ${
+                    failedVideoIds.length === 0 && activeNewBatchIds.length === 0
+                      ? "bg-[#df9e42] text-[#0b0e0d] hover:bg-[#eab05c]"
+                      : "bg-[#19201d] border border-[#34433c] text-[#f1f4f2] hover:bg-[#212a26]"
+                  }`}
+                >
+                  <Play className="w-3.5 h-3.5" />
+                  <span>
+                    {activeNewBatchIds.length > 0 || failedVideoIds.length > 0
+                      ? `全部重做（${videoNodes.length} 段）`
+                      : "整批询价并审批出片"}
+                  </span>
+                </button>
+              )}
             </div>
           </div>
 
@@ -205,32 +264,44 @@ export const StoryboardView: React.FC = () => {
                         </span>
                       </div>
                       <p className="text-[13px] text-[#98a8a0] line-clamp-2">{cfg.prompt}</p>
-                      {hasFl && cfg.requestedTier !== "omni" && (
+                      {!customerBeta && hasFl && cfg.requestedTier !== "omni" && (
                         <p className="text-[13px] text-[#df9e42]">
                           已接首尾帧：询价将切换 omni 路由
                         </p>
                       )}
-                      {cfg.inlineEnhance !== "none" && !enhanceFailed && (
+                      {!customerBeta && cfg.inlineEnhance !== "none" && !enhanceFailed && (
                         <p className="text-[13px] text-[#3ca374]">
                           内联精修：{cfg.inlineEnhance.toUpperCase()}（保留原片）
                         </p>
                       )}
-                      {enhanceFailed && (
+                      {!customerBeta && enhanceFailed && (
                         <p className="text-[13px] text-[#df9e42] flex items-center gap-1">
                           <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
                           <span>原片已保留，精修失败（费用已退）</span>
                         </p>
                       )}
-                      {run?.staleReason && (
+                      {!customerBeta && run?.staleReason && (
                         <p className="text-[13px] text-[#df9e42]">{run.staleReason}</p>
                       )}
-                      {run?.error && !enhanceFailed && (
+                      {!customerBeta && run?.error && !enhanceFailed && (
                         <p className="text-[13px] text-[#d15b4b]">{run.error}</p>
                       )}
                     </div>
 
                     <div className="flex items-center justify-between gap-2 pt-2.5 border-t border-[#242f2a]">
-                      {isPendingRun ? (
+                      {customerBeta ? (
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            openNodeEditor(node.id);
+                          }}
+                          className="flex items-center gap-1 text-[13px] font-semibold text-[#df9e42] hover:underline cursor-pointer"
+                        >
+                          <Edit3 className="w-3.5 h-3.5" />
+                          <span>编辑描述与参数</span>
+                        </button>
+                      ) : isPendingRun ? (
                         <button
                           type="button"
                           onClick={(e) => {
@@ -331,17 +402,19 @@ export const StoryboardView: React.FC = () => {
                       )}
                     </div>
                     <div className="flex flex-wrap items-center gap-2">
-                      <button
-                        type="button"
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          void requestQuoteForNodes([node.id]);
-                        }}
-                        className="flex items-center gap-1.5 px-3 py-1.5 rounded-md bg-[#df9e42] text-[#0b0e0d] text-[13px] font-semibold hover:bg-[#eab05c] cursor-pointer"
-                      >
-                        <Play className="w-3.5 h-3.5" />
-                        <span>询价生成宫格</span>
-                      </button>
+                      {!customerBeta && (
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            void requestQuoteForNodes([node.id]);
+                          }}
+                          className="flex items-center gap-1.5 px-3 py-1.5 rounded-md bg-[#df9e42] text-[#0b0e0d] text-[13px] font-semibold hover:bg-[#eab05c] cursor-pointer"
+                        >
+                          <Play className="w-3.5 h-3.5" />
+                          <span>询价生成宫格</span>
+                        </button>
+                      )}
                       <button
                         type="button"
                         onClick={(e) => {
@@ -405,14 +478,16 @@ export const StoryboardView: React.FC = () => {
               高清关键帧（{keyframeNodes.length} 帧）
             </h2>
             <div className="flex flex-wrap items-center gap-2">
-              <button
-                type="button"
-                onClick={() => void requestQuoteForNodes(keyframeNodes.map((n) => n.id))}
-                className="flex items-center gap-1.5 px-3 py-1.5 rounded-md bg-[#19201d] border border-[#34433c] text-[#f1f4f2] text-[13px] font-medium hover:bg-[#212a26] cursor-pointer"
-              >
-                <Play className="w-3.5 h-3.5 text-[#df9e42]" />
-                <span>整批询价重绘</span>
-              </button>
+              {!customerBeta && (
+                <button
+                  type="button"
+                  onClick={() => void requestQuoteForNodes(keyframeNodes.map((n) => n.id))}
+                  className="flex items-center gap-1.5 px-3 py-1.5 rounded-md bg-[#19201d] border border-[#34433c] text-[#f1f4f2] text-[13px] font-medium hover:bg-[#212a26] cursor-pointer"
+                >
+                  <Play className="w-3.5 h-3.5 text-[#df9e42]" />
+                  <span>整批询价重绘</span>
+                </button>
+              )}
               <button
                 type="button"
                 onClick={() => createVideoSeriesFromKeyframes("continuous_fl2va")}
@@ -472,9 +547,26 @@ export const StoryboardView: React.FC = () => {
                     </div>
                     <div className="flex items-center justify-between pt-2 border-t border-[#242f2a]">
                       <span className="text-[13px] text-[#98a8a0]">
-                        {run?.staleReason ? "草稿已改，待重绘" : run ? run.status : "就绪"}
+                        {customerBeta
+                          ? "样图就绪"
+                          : run?.staleReason
+                            ? "草稿已改，待重绘"
+                            : run
+                              ? run.status
+                              : "就绪"}
                       </span>
-                      {run && (run.status === "unknown" || run.status === "submitting" || run.status === "running") ? (
+                      {customerBeta ? (
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            openNodeEditor(node.id);
+                          }}
+                          className="text-[13px] font-medium text-[#df9e42] hover:underline cursor-pointer"
+                        >
+                          编辑描述
+                        </button>
+                      ) : run && (run.status === "unknown" || run.status === "submitting" || run.status === "running") ? (
                         <button
                           type="button"
                           onClick={(e) => {
@@ -574,16 +666,28 @@ export const StoryboardView: React.FC = () => {
         </details>
       </section>
 
-      {/* Stage 5: Master Timeline with Inline Trim & Single Audio Track Controls */}
+      {/* Stage 5: Master Timeline with Inline Trim, Thumb Steppers & Local Preview Player */}
       <section className="space-y-3">
         <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#242f2a] pb-2.5">
           <h2 className="text-[16px] font-semibold text-[#f1f4f2]">
-            时间线合片与 SeedVR2-7B-Sharp 母带精修
+            {customerBeta ? "时间线剪辑与本地样片预览" : "时间线合片与 SeedVR2-7B-Sharp 母带精修"}
           </h2>
-          <span className="text-[13px] text-[#98a8a0] tabular-nums">
-            {graph.timeline.clips.length} 段 · 叠化输出 {totalTimelineSec.toFixed(1)}s（
-            {Math.round(totalTimelineSec * 24)} 帧 @ 24fps）
-          </span>
+          <div className="flex items-center gap-2.5">
+            <span className="text-[13px] text-[#98a8a0] tabular-nums">
+              {graph.timeline.clips.length} 段 · 输出 {totalTimelineSec.toFixed(1)}s（
+              {Math.round(totalTimelineSec * 24)} 帧 @ 24fps）
+            </span>
+            {graph.timeline.clips.length > 0 && (
+              <button
+                type="button"
+                onClick={() => setOpenModal("player")}
+                className="flex items-center gap-1 px-2.5 py-1 rounded-md bg-[#df9e42]/18 border border-[#df9e42]/60 text-[#f6c478] text-[12px] font-medium hover:bg-[#df9e42]/28 cursor-pointer"
+              >
+                <Play className="w-3 h-3" />
+                <span>播放预览</span>
+              </button>
+            )}
+          </div>
         </div>
 
         <div className="rounded-lg bg-[#121715] border border-[#242f2a] p-4 space-y-4">
@@ -623,6 +727,20 @@ export const StoryboardView: React.FC = () => {
                         </label>
                         <label className="inline-flex items-center gap-1">
                           <span>出点</span>
+                          <button
+                            type="button"
+                            aria-label="缩短 0.5 秒"
+                            onClick={() =>
+                              updateTimelineClip(clip.clipId, {
+                                trimEndSec: Number(
+                                  Math.max(clip.trimStartSec + 0.5, clip.trimEndSec - 0.5).toFixed(1),
+                                ),
+                              })
+                            }
+                            className="p-1 rounded bg-[#161d1a] border border-[#242f2a] text-[#c5d0ca] hover:text-[#f1f4f2] cursor-pointer"
+                          >
+                            <Minus className="w-3 h-3" />
+                          </button>
                           <input
                             type="number"
                             step={0.5}
@@ -636,6 +754,18 @@ export const StoryboardView: React.FC = () => {
                             }
                             className="w-14 rounded bg-[#161d1a] border border-[#242f2a] px-1.5 py-0.5 text-[#f1f4f2]"
                           />
+                          <button
+                            type="button"
+                            aria-label="延长 0.5 秒"
+                            onClick={() =>
+                              updateTimelineClip(clip.clipId, {
+                                trimEndSec: Number(Math.min(30, clip.trimEndSec + 0.5).toFixed(1)),
+                              })
+                            }
+                            className="p-1 rounded bg-[#161d1a] border border-[#242f2a] text-[#c5d0ca] hover:text-[#f1f4f2] cursor-pointer"
+                          >
+                            <Plus className="w-3 h-3" />
+                          </button>
                         </label>
                         <select
                           aria-label="采用产物版本"
@@ -751,30 +881,51 @@ export const StoryboardView: React.FC = () => {
               )}
             </div>
 
-            <div className="flex items-center gap-2">
-              {masterNodes[0] && (
+            <div className="flex flex-wrap items-center gap-2">
+              {customerBeta ? (
                 <>
                   <button
                     type="button"
-                    onClick={() => openABCompare(masterNodes[0]!.id, true)}
-                    className="flex items-center gap-1.5 px-3 py-1.5 rounded-md bg-[#19201d] border border-[#34433c] text-[#f1f4f2] text-[13px] font-medium hover:bg-[#212a26] cursor-pointer"
+                    onClick={() => setOpenModal("player")}
+                    className="flex items-center gap-1.5 px-3.5 py-1.5 rounded-md bg-[#df9e42] text-[#0b0e0d] text-[13px] font-semibold hover:bg-[#eab05c] cursor-pointer"
                   >
-                    <Columns2 className="w-3.5 h-3.5 text-[#3ca374]" />
-                    <span>示例 A/B 对比</span>
+                    <Play className="w-3.5 h-3.5" />
+                    <span>播放样片预览</span>
                   </button>
                   <button
                     type="button"
-                    onClick={() => void requestQuoteForNodes([masterNodes[0]!.id])}
-                    className="flex items-center gap-1.5 px-3.5 py-1.5 rounded-md bg-[#df9e42] text-[#0b0e0d] text-[13px] font-semibold hover:bg-[#eab05c] cursor-pointer"
+                    onClick={() => setOpenModal("export")}
+                    className="flex items-center gap-1.5 px-3 py-1.5 rounded-md bg-[#19201d] border border-[#34433c] text-[#f1f4f2] text-[13px] font-medium hover:bg-[#212a26] cursor-pointer"
                   >
-                    <Scissors className="w-3.5 h-3.5" />
-                    <span>
-                      {(masterNodes[0]!.config as MasterNodeConfig).enhanceMode === "none"
-                        ? "询价合片导出"
-                        : "询价精修并合片"}
-                    </span>
+                    <Archive className="w-3.5 h-3.5 text-[#df9e42]" />
+                    <span>保存工程包（非视频）</span>
                   </button>
                 </>
+              ) : (
+                masterNodes[0] && (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => openABCompare(masterNodes[0]!.id, true)}
+                      className="flex items-center gap-1.5 px-3 py-1.5 rounded-md bg-[#19201d] border border-[#34433c] text-[#f1f4f2] text-[13px] font-medium hover:bg-[#212a26] cursor-pointer"
+                    >
+                      <Columns2 className="w-3.5 h-3.5 text-[#3ca374]" />
+                      <span>示例 A/B 对比</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void requestQuoteForNodes([masterNodes[0]!.id])}
+                      className="flex items-center gap-1.5 px-3.5 py-1.5 rounded-md bg-[#df9e42] text-[#0b0e0d] text-[13px] font-semibold hover:bg-[#eab05c] cursor-pointer"
+                    >
+                      <Scissors className="w-3.5 h-3.5" />
+                      <span>
+                        {(masterNodes[0]!.config as MasterNodeConfig).enhanceMode === "none"
+                          ? "询价合片导出"
+                          : "询价精修并合片"}
+                      </span>
+                    </button>
+                  </>
+                )
               )}
             </div>
           </div>

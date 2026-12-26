@@ -1,7 +1,14 @@
-import React, { lazy, Suspense, useEffect, useState } from "react";
-import { SlidersHorizontal, X } from "lucide-react";
+import React, { lazy, Suspense, useEffect, useRef } from "react";
+import { Play, SlidersHorizontal, X } from "lucide-react";
+import { isCustomerBetaMode } from "@/lib/appMode";
+import {
+  exitNativeApp,
+  initNativeShell,
+  registerNativeLifecycleHandlers,
+} from "@/lib/nativeBridge";
 import { useStudioStore } from "@/store/useStudioStore";
 import { ABComparatorModal } from "./components/ABComparatorModal";
+import { AboutBetaModal } from "./components/AboutBetaModal";
 import { ApprovalModal } from "./components/ApprovalModal";
 import { DirectorSidebar } from "./components/DirectorSidebar";
 import { EngineConfigModal } from "./components/EngineConfigModal";
@@ -9,6 +16,7 @@ import { ExportImportModal } from "./components/ExportImportModal";
 import { FeedbackModal } from "./components/FeedbackModal";
 import { MobileBottomNav } from "./components/MobileBottomNav";
 import { MobileMasterView } from "./components/MobileMasterView";
+import { StoryboardPlayerModal } from "./components/StoryboardPlayerModal";
 import { StoryboardView } from "./components/StoryboardView";
 import { TopBar } from "./components/TopBar";
 
@@ -23,26 +31,72 @@ const CanvasFallback = () => (
 export const App: React.FC = () => {
   const {
     hydrate,
+    refreshGatewayAndRuns,
     viewMode,
     mobileTab,
+    setMobileTab,
     selectedNodeId,
     graph,
     toast,
     clearToast,
+    pushToast,
     openModal,
+    setOpenModal,
+    mobileInspectorOpen,
+    setMobileInspectorOpen,
+    openNodeEditor,
     tenantId,
     sessionEpoch,
   } = useStudioStore();
-  const [mobileInspectorOpen, setMobileInspectorOpen] = useState(false);
+  const customerBeta = isCustomerBetaMode();
+  const lastBackPressAtRef = useRef<number>(0);
 
   useEffect(() => {
+    void initNativeShell();
     void hydrate();
   }, [hydrate]);
+
+  // Native Android Hardware Back Button + App foreground/background lifecycle
+  useEffect(() => {
+    return registerNativeLifecycleHandlers({
+      onBackButton: () => {
+        const state = useStudioStore.getState();
+        // 1. Always dismiss open modal first
+        if (state.openModal !== null) {
+          state.setOpenModal(null);
+          return;
+        }
+        // 2. Dismiss mobile node editor drawer next
+        if (state.mobileInspectorOpen) {
+          state.setMobileInspectorOpen(false);
+          return;
+        }
+        // 3. Return from secondary tab back to default Storyboard tab
+        if (state.mobileTab !== "storyboard") {
+          state.setMobileTab("storyboard");
+          return;
+        }
+        // 4. Double-back confirmation to prevent accidental exit during editing
+        const now = Date.now();
+        if (now - lastBackPressAtRef.current < 2200) {
+          void exitNativeApp();
+        } else {
+          lastBackPressAtRef.current = now;
+          state.pushToast("info", "再按一次返回键退出 Deer Studio（修改已自动保存）。");
+        }
+      },
+      onAppStateChange: (isActive) => {
+        if (isActive) {
+          void refreshGatewayAndRuns();
+        }
+      },
+    });
+  }, [refreshGatewayAndRuns, pushToast, setMobileTab]);
 
   // Close mobile inspector drawer whenever tenant switches
   useEffect(() => {
     setMobileInspectorOpen(false);
-  }, [tenantId, sessionEpoch]);
+  }, [tenantId, sessionEpoch, setMobileInspectorOpen]);
 
   const selectedNode = graph.nodes.find((n) => n.id === selectedNodeId);
 
@@ -92,20 +146,32 @@ export const App: React.FC = () => {
         )}
       </main>
 
-      {/* Mobile Bottom Clearance Area: shared cleanly by Toast & Inspector Trigger (zero card overlap!) */}
+      {/* Mobile Bottom Clearance Area: shared cleanly by Quick Preview + Inspector Trigger (zero card overlap!) */}
       {(mobileTab === "storyboard" || mobileTab === "canvas") && selectedNode && !mobileInspectorOpen && (
         <div className="md:hidden shrink-0 px-3 py-2 border-t border-[#242f2a] bg-[#0e1210] flex items-center justify-between gap-2">
           <span className="text-[13px] text-[#98a8a0] truncate">
             已选：<strong className="text-[#f1f4f2] font-medium">{selectedNode.title}</strong>
           </span>
-          <button
-            type="button"
-            onClick={() => setMobileInspectorOpen(true)}
-            className="flex items-center gap-1.5 px-3 py-1.5 rounded-md bg-[#161d1a] border border-[#df9e42]/70 text-[#f1f4f2] text-[13px] font-medium shrink-0 cursor-pointer"
-          >
-            <SlidersHorizontal className="w-3.5 h-3.5 text-[#df9e42]" />
-            <span>编辑参数</span>
-          </button>
+          <div className="flex items-center gap-1.5 shrink-0">
+            {customerBeta && (
+              <button
+                type="button"
+                onClick={() => setOpenModal("player")}
+                className="flex items-center gap-1 px-2.5 py-1.5 rounded-md bg-[#19201d] border border-[#34433c] text-[#f1f4f2] text-[13px] font-medium cursor-pointer"
+              >
+                <Play className="w-3.5 h-3.5 text-[#df9e42]" />
+                <span>预览</span>
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => setMobileInspectorOpen(true)}
+              className="flex items-center gap-1.5 px-3 py-1.5 rounded-md bg-[#161d1a] border border-[#df9e42]/70 text-[#f1f4f2] text-[13px] font-medium cursor-pointer"
+            >
+              <SlidersHorizontal className="w-3.5 h-3.5 text-[#df9e42]" />
+              <span>{customerBeta ? "改镜头" : "编辑参数"}</span>
+            </button>
+          </div>
         </div>
       )}
 
@@ -116,9 +182,11 @@ export const App: React.FC = () => {
           aria-modal="true"
           aria-label="移动端节点参数抽屉"
         >
-          <div className="h-[78dvh] rounded-t-2xl bg-[#101513] border-t border-[#34433c] flex flex-col overflow-hidden">
+          <div className="h-[82dvh] rounded-t-2xl bg-[#101513] border-t border-[#34433c] flex flex-col overflow-hidden pb-[env(safe-area-inset-bottom)]">
             <div className="px-4 py-3 border-b border-[#242f2a] flex items-center justify-between">
-              <span className="text-[15px] font-semibold text-[#f1f4f2]">节点参数编辑</span>
+              <span className="text-[15px] font-semibold text-[#f1f4f2]">
+                {customerBeta ? "编辑镜头描述与参数" : "节点参数编辑"}
+              </span>
               <button
                 type="button"
                 onClick={() => setMobileInspectorOpen(false)}
@@ -136,18 +204,24 @@ export const App: React.FC = () => {
 
       <MobileBottomNav />
 
-      {/* Modals: EngineConfigModal conditionally mounted & session-keyed so close/switch/logout destroys drafts! */}
-      <ApprovalModal />
+      {/* Modals: EngineConfigModal is NEVER mounted in Customer Beta flavor! */}
+      {!customerBeta && <ApprovalModal />}
       <ABComparatorModal />
-      {openModal === "engine" && <EngineConfigModal key={`${tenantId}:${sessionEpoch}`} />}
+      {!customerBeta && openModal === "engine" && <EngineConfigModal key={`${tenantId}:${sessionEpoch}`} />}
+      <AboutBetaModal />
+      <StoryboardPlayerModal
+        open={openModal === "player"}
+        onClose={() => setOpenModal(null)}
+        onEditShot={(nodeId) => openNodeEditor(nodeId)}
+      />
       <ExportImportModal />
       <FeedbackModal />
 
-      {/* Non-Overlapping Toast Banner (bottom-anchored on BOTH mobile & desktop so it NEVER covers TopBar / 待核对 strip!) */}
+      {/* Non-Overlapping Toast Banner (bottom-anchored on BOTH mobile & desktop so it NEVER covers TopBar!) */}
       {toast && (
         <div
           role="status"
-          className={`fixed bottom-[114px] md:bottom-5 left-1/2 -translate-x-1/2 z-50 max-w-[92vw] md:max-w-[540px] px-4 py-2.5 rounded-lg border shadow-xl flex items-center gap-3 text-[13px] ${
+          className={`fixed bottom-[118px] md:bottom-5 left-1/2 -translate-x-1/2 z-50 max-w-[92vw] md:max-w-[540px] px-4 py-2.5 rounded-lg border shadow-xl flex items-center gap-3 text-[13px] ${
             toast.tone === "error"
               ? "bg-[#261412] border-[#d15b4b]/60 text-[#f5c0b8]"
               : toast.tone === "warning"

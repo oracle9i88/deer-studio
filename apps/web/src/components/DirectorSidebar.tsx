@@ -20,6 +20,7 @@ import {
 } from "@deer-studio/core";
 import {
   AlertTriangle,
+  Archive,
   Check,
   Columns2,
   Play,
@@ -29,6 +30,7 @@ import {
   Trash2,
   Undo2,
 } from "lucide-react";
+import { isCustomerBetaMode } from "@/lib/appMode";
 import { useStudioStore } from "@/store/useStudioStore";
 
 export const DirectorSidebar: React.FC<{ forcedTab?: "director" | "inspector" | "ledger" }> = ({
@@ -51,12 +53,16 @@ export const DirectorSidebar: React.FC<{ forcedTab?: "director" | "inspector" | 
     deleteNode,
     requestQuoteForNodes,
     openABCompare,
+    setOpenModal,
+    setMobileInspectorOpen,
     reconcilePendingRuns,
     testCrossTenantMergeGuard,
   } = useStudioStore();
 
   const [input, setInput] = useState("");
-  const tab = forcedTab ?? rightTab;
+  const customerBeta = isCustomerBetaMode();
+  const rawTab = forcedTab ?? rightTab;
+  const tab = customerBeta && rawTab === "ledger" ? "director" : rawTab;
   const selectedNode = graph.nodes.find((n) => n.id === selectedNodeId) ?? null;
 
   const handleSend = (e: React.FormEvent) => {
@@ -73,12 +79,16 @@ export const DirectorSidebar: React.FC<{ forcedTab?: "director" | "inspector" | 
     <aside className="h-full flex flex-col bg-[#101513] border-l border-[#242f2a] min-w-0">
       {!forcedTab && (
         <div className="h-[44px] shrink-0 border-b border-[#242f2a] px-3 flex items-center gap-1">
-          {(
-            [
-              { id: "director", label: "导演提案" },
-              { id: "inspector", label: "节点参数" },
-              { id: "ledger", label: "任务与账本" },
-            ] as const
+          {(customerBeta
+            ? ([
+                { id: "director", label: "导演提案" },
+                { id: "inspector", label: "镜头编辑" },
+              ] as const)
+            : ([
+                { id: "director", label: "导演提案" },
+                { id: "inspector", label: "节点参数" },
+                { id: "ledger", label: "任务与账本" },
+              ] as const)
           ).map((item) => (
             <button
               key={item.id}
@@ -412,14 +422,20 @@ export const DirectorSidebar: React.FC<{ forcedTab?: "director" | "inspector" | 
                         ))}
                       </select>
                     </label>
-                    <button
-                      type="button"
-                      onClick={() => void requestQuoteForNodes([selectedNode.id])}
-                      className="w-full flex items-center justify-center gap-1.5 py-2 rounded-md bg-[#df9e42] text-[#0b0e0d] text-[14px] font-semibold hover:bg-[#eab05c] cursor-pointer"
-                    >
-                      <Play className="w-4 h-4" />
-                      <span>模拟询价并生成</span>
-                    </button>
+                    {customerBeta ? (
+                      <div className="p-2.5 rounded-md bg-[#141e19] border border-[#294035] text-[12px] text-[#98c5b1] leading-relaxed">
+                        样片体验提示：修改文字会即时保存到本机，画面保持内置示例静帧（不扣费）。
+                      </div>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={() => void requestQuoteForNodes([selectedNode.id])}
+                        className="w-full flex items-center justify-center gap-1.5 py-2 rounded-md bg-[#df9e42] text-[#0b0e0d] text-[14px] font-semibold hover:bg-[#eab05c] cursor-pointer"
+                      >
+                        <Play className="w-4 h-4" />
+                        <span>模拟询价并生成</span>
+                      </button>
+                    )}
                   </div>
                 );
               })()}
@@ -429,6 +445,11 @@ export const DirectorSidebar: React.FC<{ forcedTab?: "director" | "inspector" | 
                 const cfg = selectedNode.config as VideoNodeConfig;
                 return (
                   <div className="space-y-3">
+                    {customerBeta && (
+                      <div className="p-2.5 rounded-md bg-[#141e19] border border-[#294035] text-[12px] text-[#98c5b1] leading-relaxed">
+                        修改镜头描述与参数会立即保存并同步到分镜预览字幕；当前为内置样片，画面不会重新生成，也不扣费。
+                      </div>
+                    )}
                     <label className="block space-y-1">
                       <span className="text-[13px] text-[#98a8a0]">分镜动作与运镜描述</span>
                       <textarea
@@ -503,24 +524,38 @@ export const DirectorSidebar: React.FC<{ forcedTab?: "director" | "inspector" | 
                         </select>
                       </label>
                     </div>
-                    {cfg.ratio !== "16:9" && cfg.inlineEnhance !== "none" && (
+                    {!customerBeta && cfg.ratio !== "16:9" && cfg.inlineEnhance !== "none" && (
                       <div className="p-2.5 rounded-md bg-[#d15b4b]/15 border border-[#d15b4b]/50 text-[13px] text-[#f0a599]">
                         当前精修仅开放 16:9；{cfg.ratio} 竖屏/方片需待 SeedVR2 v2.1.0 补边裁剪实测通过后放行。
                       </div>
                     )}
                     <div className="flex items-center gap-2 pt-1">
-                      <button
-                        type="button"
-                        onClick={() => void requestQuoteForNodes([selectedNode.id])}
-                        className="flex-1 flex items-center justify-center gap-1.5 py-2 rounded-md bg-[#df9e42] text-[#0b0e0d] text-[14px] font-semibold hover:bg-[#eab05c] cursor-pointer"
-                      >
-                        <Play className="w-4 h-4" />
-                        <span>模拟询价</span>
-                      </button>
+                      {customerBeta ? (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setMobileInspectorOpen(false);
+                            setOpenModal("player");
+                          }}
+                          className="flex-1 flex items-center justify-center gap-1.5 py-2 rounded-md bg-[#df9e42] text-[#0b0e0d] text-[14px] font-semibold hover:bg-[#eab05c] cursor-pointer"
+                        >
+                          <Play className="w-4 h-4" />
+                          <span>播放分镜预览</span>
+                        </button>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={() => void requestQuoteForNodes([selectedNode.id])}
+                          className="flex-1 flex items-center justify-center gap-1.5 py-2 rounded-md bg-[#df9e42] text-[#0b0e0d] text-[14px] font-semibold hover:bg-[#eab05c] cursor-pointer"
+                        >
+                          <Play className="w-4 h-4" />
+                          <span>模拟询价</span>
+                        </button>
+                      )}
                       {selectedNode.enhancedPreviewUrl && (
                         <button
                           type="button"
-                          onClick={() => openABCompare(selectedNode.id)}
+                          onClick={() => openABCompare(selectedNode.id, customerBeta)}
                           className="px-3 py-2 rounded-md bg-[#19201d] border border-[#34433c] text-[#3ca374] cursor-pointer"
                         >
                           <Columns2 className="w-4 h-4" />
@@ -538,7 +573,9 @@ export const DirectorSidebar: React.FC<{ forcedTab?: "director" | "inspector" | 
                   <div className="space-y-3">
                     <label className="block space-y-1">
                       <span className="text-[13px] text-[#98a8a0]">
-                        独立精修档位（按叠化后输出成片时长计费，校验全部源片段画幅）
+                        {customerBeta
+                          ? "预设输出精修规格（接入真实算力后生效）"
+                          : "独立精修档位（按叠化后输出成片时长计费，校验全部源片段画幅）"}
                       </span>
                       <select
                         value={cfg.enhanceMode}
@@ -547,19 +584,46 @@ export const DirectorSidebar: React.FC<{ forcedTab?: "director" | "inspector" | 
                         }
                         className="w-full rounded-md bg-[#161d1a] border border-[#242f2a] px-2.5 py-2 text-[14px] text-[#f1f4f2]"
                       >
-                        <option value="none">仅无损叠化合片（0 支）</option>
+                        <option value="none">仅无损叠化合片{customerBeta ? "" : "（0 支）"}</option>
                         <option value="1080p_master">合片 + 1080p 7B-Sharp 精修</option>
                         <option value="2k">合片 + 2K 精修</option>
                         <option value="4k">合片 + 4K 精修</option>
                       </select>
                     </label>
-                    <button
-                      type="button"
-                      onClick={() => void requestQuoteForNodes([selectedNode.id])}
-                      className="w-full py-2 rounded-md bg-[#df9e42] text-[#0b0e0d] text-[14px] font-semibold hover:bg-[#eab05c] cursor-pointer"
-                    >
-                      询价并执行合片
-                    </button>
+                    {customerBeta ? (
+                      <div className="grid grid-cols-2 gap-2">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setMobileInspectorOpen(false);
+                            setOpenModal("player");
+                          }}
+                          className="flex items-center justify-center gap-1.5 py-2 rounded-md bg-[#df9e42] text-[#0b0e0d] text-[13px] font-semibold cursor-pointer"
+                        >
+                          <Play className="w-4 h-4" />
+                          <span>播放预览</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setMobileInspectorOpen(false);
+                            setOpenModal("export");
+                          }}
+                          className="flex items-center justify-center gap-1.5 py-2 rounded-md bg-[#19201d] border border-[#34433c] text-[#f1f4f2] text-[13px] font-medium cursor-pointer"
+                        >
+                          <Archive className="w-4 h-4 text-[#df9e42]" />
+                          <span>保存工程包</span>
+                        </button>
+                      </div>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={() => void requestQuoteForNodes([selectedNode.id])}
+                        className="w-full py-2 rounded-md bg-[#df9e42] text-[#0b0e0d] text-[14px] font-semibold hover:bg-[#eab05c] cursor-pointer"
+                      >
+                        询价并执行合片
+                      </button>
+                    )}
                   </div>
                 );
               })()}
@@ -568,8 +632,8 @@ export const DirectorSidebar: React.FC<{ forcedTab?: "director" | "inspector" | 
         </div>
       )}
 
-      {/* TAB 3: RUN HISTORY, RECOVERY & INTEGER LEDGER */}
-      {tab === "ledger" && (
+      {/* TAB 3: RUN HISTORY, RECOVERY & INTEGER LEDGER (Dev/QA mode only!) */}
+      {!customerBeta && tab === "ledger" && (
         <div className="flex-1 overflow-y-auto p-4 space-y-5">
           <div className="p-3.5 rounded-lg bg-[#141a17] border border-[#242f2a] space-y-2">
             <div className="flex items-center justify-between">

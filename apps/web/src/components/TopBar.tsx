@@ -11,7 +11,9 @@ import {
   MessageSquare,
   RefreshCw,
   SlidersHorizontal,
+  Sparkles,
 } from "lucide-react";
+import { isCustomerBetaMode } from "@/lib/appMode";
 import { useStudioStore } from "@/store/useStudioStore";
 import { DeerLogo } from "./DeerLogo";
 
@@ -36,14 +38,15 @@ export const TopBar: React.FC = () => {
   } = useStudioStore();
 
   const [projectMenuOpen, setProjectMenuOpen] = useState(false);
-  const unknownCount = runs.filter((r) => r.status === "unknown").length;
+  const customerBeta = isCustomerBetaMode();
+  const unknownCount = customerBeta ? 0 : runs.filter((r) => r.status === "unknown").length;
   const staleTimeLabel = usageStaleAt
     ? new Date(usageStaleAt).toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit" })
     : null;
 
   return (
-    <div className="shrink-0">
-      <header className="h-[52px] border-b border-[#242f2a] bg-[#101513] px-2.5 sm:px-4 flex items-center justify-between gap-2">
+    <div className="shrink-0 pt-[env(safe-area-inset-top)] bg-[#101513]">
+      <header className="h-[52px] border-b border-[#242f2a] bg-[#101513] px-2.5 sm:px-4 flex items-center justify-between gap-1.5 sm:gap-2">
         {/* Left: Compact Brand (logo-only on <420px to guarantee zero overlap at 360px) + Project Menu */}
         <div className="flex items-center gap-2 min-w-0">
           <div className="flex items-center gap-2 shrink-0">
@@ -67,7 +70,7 @@ export const TopBar: React.FC = () => {
               onClick={() => setProjectMenuOpen((v) => !v)}
               aria-expanded={projectMenuOpen}
               aria-label="项目管理与切换"
-              className="flex items-center gap-1.5 max-w-[155px] sm:max-w-[240px] rounded-md bg-[#161d1a] border border-[#242f2a] hover:border-[#34433c] px-2.5 py-1.5 text-[13px] text-[#f1f4f2] transition-[border-color] duration-150 cursor-pointer"
+              className="flex items-center gap-1 max-w-[128px] min-[400px]:max-w-[165px] sm:max-w-[240px] rounded-md bg-[#161d1a] border border-[#242f2a] hover:border-[#34433c] px-2 sm:px-2.5 py-1.5 text-[13px] text-[#f1f4f2] transition-[border-color] duration-150 cursor-pointer"
             >
               <span className="truncate">{graph.title}</span>
               <ChevronDown className="w-3.5 h-3.5 text-[#98a8a0] shrink-0" />
@@ -179,34 +182,46 @@ export const TopBar: React.FC = () => {
           </button>
         </div>
 
-        {/* Right: Quota & Actions */}
+        {/* Right: Customer Beta Honest Free-Demo Pill OR Dev/QA Quota Pill + Actions */}
         <div className="flex items-center gap-1.5 shrink-0">
-          <button
-            type="button"
-            onClick={() => setOpenModal("engine")}
-            className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-md bg-[#161d1a] border border-[#242f2a] hover:border-[#34433c] text-[13px] whitespace-nowrap transition-[border-color] duration-150 cursor-pointer"
-            title="引擎配置与租户切换（密钥仅存内存）"
-          >
-            <span className="tabular-nums font-medium text-[#df9e42]">
-              {backendMode === "bff-unreachable"
-                ? usageUnavailable
-                  ? "余额暂不可用"
-                  : `上次 ${usage.availableUnitsDisplay} 支`
-                : `${usage.availableUnitsDisplay} 支`}
-            </span>
-            <span className="hidden lg:inline text-[#98a8a0]">
-              {backendMode === "bff-unreachable"
-                ? staleTimeLabel
-                  ? `账本离线 (${staleTimeLabel})`
-                  : "账本离线"
-                : h3Verified
-                  ? "H3 已载入"
-                  : backendMode === "sqlite-bff"
-                    ? "SQLite BFF"
-                    : "本地演示"}
-            </span>
-            <SlidersHorizontal className="w-3.5 h-3.5 text-[#98a8a0]" />
-          </button>
+          {customerBeta ? (
+            <button
+              type="button"
+              onClick={() => setOpenModal("about-beta")}
+              className="flex items-center gap-1 px-2 sm:px-2.5 py-1.5 rounded-md bg-[#13241c] border border-[#2e5d47] hover:border-[#3ca374] text-[12px] sm:text-[13px] text-[#7ee8ba] font-medium whitespace-nowrap transition-[border-color] duration-150 cursor-pointer"
+              title="内置样片离线体验，不扣费"
+            >
+              <Sparkles className="w-3.5 h-3.5 shrink-0 text-[#3ca374]" />
+              <span>样片体验 · 不扣费</span>
+            </button>
+          ) : (
+            <button
+              type="button"
+              onClick={() => setOpenModal("engine")}
+              className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-md bg-[#161d1a] border border-[#242f2a] hover:border-[#34433c] text-[13px] whitespace-nowrap transition-[border-color] duration-150 cursor-pointer"
+              title="引擎配置与租户切换（密钥仅存内存）"
+            >
+              <span className="tabular-nums font-medium text-[#df9e42]">
+                {backendMode === "bff-unreachable"
+                  ? usageUnavailable
+                    ? "余额暂不可用"
+                    : `上次 ${usage.availableUnitsDisplay} 支`
+                  : `${usage.availableUnitsDisplay} 支`}
+              </span>
+              <span className="hidden lg:inline text-[#98a8a0]">
+                {backendMode === "bff-unreachable"
+                  ? staleTimeLabel
+                    ? `账本离线 (${staleTimeLabel})`
+                    : "账本离线"
+                  : h3Verified
+                    ? "H3 已载入"
+                    : backendMode === "sqlite-bff"
+                      ? "SQLite BFF"
+                      : "本地演示"}
+              </span>
+              <SlidersHorizontal className="w-3.5 h-3.5 text-[#98a8a0]" />
+            </button>
+          )}
 
           <button
             type="button"
@@ -229,8 +244,8 @@ export const TopBar: React.FC = () => {
         </div>
       </header>
 
-      {/* Dedicated Full-Width Recovery / Ledger Offline Strip (Zero 360px TopBar collision!) */}
-      {backendMode === "bff-unreachable" && unknownCount === 0 && (
+      {/* Dedicated Full-Width Recovery / Ledger Offline Strip (Dev/BFF mode only) */}
+      {!customerBeta && backendMode === "bff-unreachable" && unknownCount === 0 && (
         <div
           role="status"
           className="bg-[#231910] border-b border-[#df9e42]/45 px-3 sm:px-5 py-2 flex flex-wrap items-center justify-between gap-2 text-[13px]"

@@ -1,13 +1,19 @@
 import { describe, expect, test } from "bun:test";
-import { createDemoClayStoryboard, sha256Hex, validateAndApplyPlanOps } from "@deer-studio/core";
+import { BRAND, createDemoClayStoryboard, sha256Hex, validateAndApplyPlanOps } from "@deer-studio/core";
+import { resolveAppFlavor } from "../src/lib/appMode";
 import { makeContentAddressedAssetId } from "../src/lib/assetStore";
 import type { StoredRunRow } from "../src/lib/db";
 import { deriveNodeEnhanceStatus } from "../src/lib/enhanceStatus";
+import { buildSanitizedFeedbackPayload, formatFeedbackShareText } from "../src/lib/feedback";
 import {
   evaluateLedgerAffinityForReconcile,
   resolveModeWhenHealthFails,
 } from "../src/lib/ledgerAffinity";
 import { applySemanticUndoDelta, computeProposalUndoDelta } from "../src/lib/projectTx";
+import {
+  buildStoryboardPlaybackPlan,
+  samplePlaybackFrameAt,
+} from "../src/lib/storyboardPlayback";
 
 describe("Deer Studio Web Invariants (Content-Addressed Assets & Semantic Proposal Undo)", () => {
   test("Two bundles reusing the same artifactId with different image bytes map to distinct immutable content-addressed keys", async () => {
@@ -225,5 +231,82 @@ describe("Deer Studio Web Invariants (Content-Addressed Assets & Semantic Propos
       expectedLedgerInstanceId: "bff_ledger_ORIGINAL",
     });
     expect(exactMatch).toEqual({ allowed: true, target: "sqlite-bff" });
+  });
+
+  test("M2 Android Customer Beta: flavor isolation, storyboard playback trim/xfade responsiveness, and sanitized feedback formatting", () => {
+    // 1. Flavor resolution: native Android or VITE_DEER_APP_FLAVOR=customer-beta -> customer-beta
+    expect(resolveAppFlavor({ envFlavor: "customer-beta", isNative: false })).toBe("customer-beta");
+    expect(resolveAppFlavor({ isNative: true })).toBe("customer-beta");
+    expect(resolveAppFlavor({ search: "?flavor=customer-beta", isNative: false })).toBe("customer-beta");
+    expect(resolveAppFlavor({ envFlavor: "dev-offline", isNative: true })).toBe("dev-offline");
+    expect(resolveAppFlavor({ isNative: false, search: "" })).toBe("dev-offline");
+
+    // 2. Storyboard local playback plan reflects trim edits & xfade overlaps immediately
+    const g = createDemoClayStoryboard(1_700_000_000_000, "m2play");
+    const planInitial = buildStoryboardPlaybackPlan(g);
+    expect(planInitial.segments).toHaveLength(3);
+    // 5 + 5 + 5 - 0.5 - 0.5 = 14.0s
+    expect(planInitial.totalDurationSec).toBe(14);
+
+    // Mid-crossfade between clip 0 (ends 5.0) and clip 1 (starts 4.5): t=4.75 -> incomingOpacity = 0.5
+    const xfadeFrame = samplePlaybackFrameAt(planInitial, 4.75);
+    expect(xfadeFrame.primary?.index).toBe(0);
+    expect(xfadeFrame.incoming?.index).toBe(1);
+    expect(xfadeFrame.incomingOpacity).toBeCloseTo(0.5, 2);
+
+    // Edit clip 1 trimEndSec from 5 -> 2.5s AND edit shot prompt text -> playback updates immediately!
+    g.timeline.clips[0]!.trimEndSec = 2.5;
+    const vid1 = g.nodes.find((n) => n.id === g.timeline.clips[0]!.sourceNodeId)!;
+    (vid1.config as { prompt: string }).prompt = "客户实测改写：慢推暖光木屋特写";
+    const planEdited = buildStoryboardPlaybackPlan(g);
+    // 2.5 + 5 + 5 - 0.5 - 0.5 = 11.5s
+    expect(planEdited.totalDurationSec).toBe(11.5);
+    expect(planEdited.segments[0]!.promptText).toBe("客户实测改写：慢推暖光木屋特写");
+
+    // 3. Feedback formatter includes exact beta version, build code, page & text — zero secrets/projects
+    const payload = buildSanitizedFeedbackPayload({
+      draft: {
+        tags: ["改镜头顺手度", "样片预览节奏"],
+        message: "手机改描述很顺手，希望能支持手势拖拽排序。",
+        contact: "试用客户小王",
+        updatedAt: 1_700_000_000_000,
+      },
+      appInfo: {
+        appName: BRAND.displayName,
+        appId: BRAND.androidBetaAppId,
+        versionName: BRAND.appVersion,
+        versionCode: BRAND.androidVersionCode,
+        platform: "android",
+      },
+      context: {
+        pageLabel: "分镜流",
+        selectedShotTitle: "视频段 2 · 镜 2→3",
+      },
+    });
+    expect(payload.version).toBe("0.2.0-beta.1");
+    expect(payload.build).toBe(20001);
+    expect(payload.appId).toBe("studio.deer.app.beta");
+    expect(payload.autoAttachedProjectOrSecrets).toBe(false);
+
+    const shareText = formatFeedbackShareText({
+      draft: {
+        tags: payload.tags,
+        message: payload.message,
+        contact: payload.contact,
+        updatedAt: 1_700_000_000_000,
+      },
+      appInfo: {
+        appName: BRAND.displayName,
+        appId: BRAND.androidBetaAppId,
+        versionName: BRAND.appVersion,
+        versionCode: BRAND.androidVersionCode,
+        platform: "android",
+      },
+      context: { pageLabel: "分镜流", selectedShotTitle: "视频段 2 · 镜 2→3" },
+    });
+    expect(shareText).toContain("0.2.0-beta.1 (build 20001)");
+    expect(shareText).toContain("studio.deer.app.beta");
+    expect(shareText).toContain("所在页面：分镜流 / 视频段 2 · 镜 2→3");
+    expect(shareText).toContain("未自动附带工程、素材或任何密钥");
   });
 });

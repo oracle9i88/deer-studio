@@ -1,6 +1,7 @@
 import React, { useState } from "react";
 import type { VideoNodeConfig } from "@deer-studio/core";
 import { AlertTriangle, Clock, Info, RefreshCw, Sparkles, X, ZoomIn, ZoomOut } from "lucide-react";
+import { isCustomerBetaMode } from "@/lib/appMode";
 import { deriveNodeEnhanceStatus } from "@/lib/enhanceStatus";
 import { useStudioStore } from "@/store/useStudioStore";
 
@@ -35,7 +36,9 @@ export const ABComparatorModal: React.FC = () => {
   const origUrl = (rawOrig && resolvedAssetUrls[rawOrig]) || rawOrig;
   const enhUrl = (rawEnh && resolvedAssetUrls[rawEnh]) || rawEnh;
 
+  const customerBeta = isCustomerBetaMode();
   const canStandaloneEnhance =
+    !customerBeta &&
     node.kind === "video" &&
     Boolean(statusInfo.origArtifactId) &&
     (statusInfo.state === "failed" || statusInfo.state === "unrequested");
