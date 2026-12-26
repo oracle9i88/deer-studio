@@ -46,7 +46,7 @@ export const DirectorSidebar: React.FC<{ forcedTab?: "director" | "inspector" | 
     sendDirectorPrompt,
     applyProposal,
     undoLastProposal,
-    lastAppliedUndoGraph,
+    lastAppliedUndoDelta,
     updateNodeConfig,
     deleteNode,
     requestQuoteForNodes,
@@ -67,7 +67,7 @@ export const DirectorSidebar: React.FC<{ forcedTab?: "director" | "inspector" | 
   };
 
   const canUndoCurrentProject =
-    lastAppliedUndoGraph !== null && lastAppliedUndoGraph.projectId === graph.projectId;
+    lastAppliedUndoDelta !== null && lastAppliedUndoDelta.projectId === graph.projectId;
 
   return (
     <aside className="h-full flex flex-col bg-[#101513] border-l border-[#242f2a] min-w-0">

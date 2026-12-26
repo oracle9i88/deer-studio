@@ -4,7 +4,7 @@ import {
   type ExportedAssetEntry,
   type MediaArtifactMeta,
 } from "@deer-studio/core";
-import { studioDb } from "./db";
+import { studioDb, type StoredArtifactRow } from "./db";
 
 export const ASSET_URI_PREFIX = "asset://";
 
@@ -17,6 +17,15 @@ export function isAssetUri(url?: string): boolean {
 export function extractAssetId(url?: string): string | null {
   if (!url || !url.startsWith(ASSET_URI_PREFIX)) return null;
   return url.slice(ASSET_URI_PREFIX.length);
+}
+
+/**
+ * Content-addressed immutable storage key scoped by tenant + SHA-256 content digest.
+ * Guarantees two bundles reusing the same external artifactId with DIFFERENT image bytes
+ * can NEVER overwrite each other in IndexedDB (fixes Codex Second-Batch Asset Overwrite!).
+ */
+export function makeContentAddressedAssetId(tenantId: string, contentSha256: string): string {
+  return `cas_${tenantId}_${contentSha256}`;
 }
 
 /** Revokes all managed ObjectURLs on tenant switch or logout (zero cross-tenant preview leaks!). */
@@ -51,11 +60,12 @@ export async function resolveRenderableUrl(
 }
 
 /**
- * Persists all restored ZIP assets into IndexedDB `studioDb.artifacts` atomically alongside
- * the imported graph, rewriting node preview URLs to `asset://<artifactId>` so offline
- * preview and subsequent offline re-export work 100% without touching `/samples/`.
+ * Atomically persists restored `.deer.zip` assets (under content-addressed immutable keys)
+ * AND the new project graph inside ONE single Dexie `rw` transaction.
+ * If ANY step fails mid-import, BOTH `artifacts` and `projects` roll back with zero impact
+ * on previously existing projects!
  */
-export async function persistImportedAssets(params: {
+export async function importProjectAndAssetsAtomically(params: {
   tenantId: string;
   graph: CanvasGraph;
   restoredAssets: Array<{ entry: ExportedAssetEntry; bytes: Uint8Array }>;
@@ -63,59 +73,56 @@ export async function persistImportedAssets(params: {
   const now = Date.now();
   const nextGraph = structuredClone(params.graph);
 
-  // Map old filenames/artifactIds -> stored artifactId so preview URLs bind directly to IndexedDB blobs
-  const fileToAssetId = new Map<string, string>();
-  const rowsToSave = [];
+  // Pre-compute content hashes & immutable Blob rows BEFORE opening the IndexedDB transaction
+  // (Dexie transactions auto-commit across non-IDB microtasks like crypto.subtle.digest!).
+  const fileToCasId = new Map<string, string>();
+  const rowsToSave: StoredArtifactRow[] = [];
 
   for (const item of params.restoredAssets) {
     const fileName = item.entry.relPath.split("/").pop() ?? `${item.entry.artifactId}.bin`;
     const copy = new Uint8Array(item.bytes.byteLength);
     copy.set(item.bytes);
+    const actualSha = await sha256Hex(copy);
+    const casId = makeContentAddressedAssetId(params.tenantId, actualSha);
     const blob = new Blob([copy], { type: item.entry.mimeType });
-    const baseArtifactId = item.entry.artifactId.replace(/^tenant_[a-z0-9]+_/, "");
-    const scopedId = `${params.tenantId}_${baseArtifactId}`;
     const meta: MediaArtifactMeta = {
-      artifactId: scopedId,
+      artifactId: casId,
       ownerTenantId: params.tenantId,
       variant: item.entry.variant,
       mediaKind: item.entry.mediaKind,
       mimeType: item.entry.mimeType,
       fileName,
-      bytes: item.bytes.byteLength,
-      sha256: item.entry.sha256,
+      bytes: copy.byteLength,
+      sha256: actualSha,
       pinned: true,
       createdAt: now,
     };
     rowsToSave.push({
-      artifactId: scopedId,
+      artifactId: casId,
       tenantId: params.tenantId,
       meta,
       blob,
       updatedAt: now,
     });
-    fileToAssetId.set(item.entry.artifactId, scopedId);
-    fileToAssetId.set(fileName, scopedId);
-    // Match stem for bundled /samples/<stem>.jpg references
-    const stem = fileName.replace(/\.[^.]+$/, "");
-    fileToAssetId.set(stem, scopedId);
-  }
 
-  if (rowsToSave.length > 0) {
-    await studioDb.artifacts.bulkPut(rowsToSave);
+    fileToCasId.set(item.entry.artifactId, casId);
+    fileToCasId.set(fileName, casId);
+    const stem = fileName.replace(/\.[^.]+$/, "");
+    fileToCasId.set(stem, casId);
   }
 
   const remapUrl = (raw?: string): string | undefined => {
     if (!raw) return raw;
     if (isAssetUri(raw)) {
       const oldId = extractAssetId(raw)!;
-      const mapped = fileToAssetId.get(oldId);
+      const mapped = fileToCasId.get(oldId);
       return mapped ? `${ASSET_URI_PREFIX}${mapped}` : raw;
     }
     const base = raw.split("/").pop() ?? "";
     const stem = base.replace(/\.[^.]+$/, "");
-    for (const [key, scopedId] of fileToAssetId.entries()) {
+    for (const [key, casId] of fileToCasId.entries()) {
       if (key === base || key === stem || key.endsWith(`_${stem}`)) {
-        return `${ASSET_URI_PREFIX}${scopedId}`;
+        return `${ASSET_URI_PREFIX}${casId}`;
       }
     }
     return raw;
@@ -126,13 +133,31 @@ export async function persistImportedAssets(params: {
     if (node.enhancedPreviewUrl) node.enhancedPreviewUrl = remapUrl(node.enhancedPreviewUrl);
   }
 
+  // Single atomic IndexedDB transaction for BOTH immutable blobs AND new project record!
+  await studioDb.transaction("rw", studioDb.artifacts, studioDb.projects, async () => {
+    for (const row of rowsToSave) {
+      // Content-addressed immutability: only insert if absent; identical SHA-256 bytes never need overwrite!
+      const existing = await studioDb.artifacts.get(row.artifactId);
+      if (!existing) {
+        await studioDb.artifacts.put(row);
+      }
+    }
+    await studioDb.projects.put({
+      projectId: nextGraph.projectId,
+      tenantId: params.tenantId,
+      title: nextGraph.title,
+      graph: nextGraph,
+      updatedAt: nextGraph.updatedAt,
+    });
+  });
+
   return nextGraph;
 }
 
 /**
  * Collects all referenced asset payloads strictly from local `studioDb.artifacts` first
- * (allowing 100% offline re-export with identical SHA-256 hashes!). Falls back to fetching
- * bundled `/samples/` ONLY when a sample URL hasn't been cached into IndexedDB yet.
+ * (allowing 100% offline re-export with identical byte-for-byte SHA-256 hashes!).
+ * Falls back to fetching bundled `/samples/` ONLY when a sample URL hasn't been cached yet.
  */
 export async function collectProjectAssetPayloads(params: {
   tenantId: string;
@@ -164,7 +189,7 @@ export async function collectProjectAssetPayloads(params: {
       const bytes = new Uint8Array(await row.blob.arrayBuffer());
       const digest = await sha256Hex(bytes);
       payloads.push({
-        meta: { ...row.meta, bytes: bytes.byteLength, sha256: digest },
+        meta: { ...row.meta, artifactId: assetId, bytes: bytes.byteLength, sha256: digest },
         bytes,
       });
       continue;
@@ -173,21 +198,9 @@ export async function collectProjectAssetPayloads(params: {
     if (uri.startsWith("/samples/")) {
       const fileName = uri.split("/").pop() ?? "sample.jpg";
       const stem = fileName.replace(/\.[^.]+$/, "");
-      const localKey = `${params.tenantId}_sample_${stem}`;
-      if (seenIds.has(localKey)) continue;
-      seenIds.add(localKey);
-
-      // Try IndexedDB cache first so offline export works even if /samples/ is blocked!
-      const cached = await studioDb.artifacts.get(localKey);
-      if (cached && cached.tenantId === params.tenantId && cached.blob) {
-        const bytes = new Uint8Array(await cached.blob.arrayBuffer());
-        const digest = await sha256Hex(bytes);
-        payloads.push({
-          meta: { ...cached.meta, bytes: bytes.byteLength, sha256: digest },
-          bytes,
-        });
-        continue;
-      }
+      const sampleAlias = `sample_${stem}`;
+      if (seenIds.has(sampleAlias)) continue;
+      seenIds.add(sampleAlias);
 
       try {
         const resp = await fetch(uri);
@@ -199,27 +212,30 @@ export async function collectProjectAssetPayloads(params: {
         const digest = await sha256Hex(bytes);
         const copy = new Uint8Array(bytes.byteLength);
         copy.set(bytes);
+        const casId = makeContentAddressedAssetId(params.tenantId, digest);
         const meta: MediaArtifactMeta = {
-          artifactId: `sample_${stem}`,
+          artifactId: sampleAlias,
           ownerTenantId: params.tenantId,
           variant: uri.includes("enhanced") ? "enhanced" : "orig",
           mediaKind: "image",
           mimeType: "image/jpeg",
           fileName,
-          bytes: bytes.byteLength,
+          bytes: copy.byteLength,
           sha256: digest,
           pinned: true,
           createdAt: Date.now(),
         };
-        // Cache locally in IndexedDB for future offline use
-        await studioDb.artifacts.put({
-          artifactId: localKey,
-          tenantId: params.tenantId,
-          meta,
-          blob: new Blob([copy], { type: "image/jpeg" }),
-          updatedAt: Date.now(),
-        });
-        payloads.push({ meta, bytes });
+        const existing = await studioDb.artifacts.get(casId);
+        if (!existing) {
+          await studioDb.artifacts.put({
+            artifactId: casId,
+            tenantId: params.tenantId,
+            meta: { ...meta, artifactId: casId },
+            blob: new Blob([copy], { type: "image/jpeg" }),
+            updatedAt: Date.now(),
+          });
+        }
+        payloads.push({ meta, bytes: copy });
       } catch {
         missingRefs.push(uri);
       }

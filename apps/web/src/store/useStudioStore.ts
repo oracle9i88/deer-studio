@@ -28,7 +28,7 @@ import {
 } from "@deer-studio/core";
 import {
   collectProjectAssetPayloads,
-  persistImportedAssets,
+  importProjectAndAssetsAtomically,
   resolveRenderableUrl,
   revokeAllSessionAssetUrls,
 } from "@/lib/assetStore";
@@ -38,6 +38,13 @@ import {
   persistentGateway,
   subscribeGatewaySync,
 } from "@/lib/persistentGateway";
+import {
+  applySemanticUndoDelta,
+  commitProjectMutation,
+  computeProposalUndoDelta,
+  subscribeProjectSync,
+  type ProposalUndoDelta,
+} from "@/lib/projectTx";
 
 export type ViewMode = "storyboard" | "canvas";
 export type MobileTab = "director" | "storyboard" | "canvas" | "master";
@@ -115,9 +122,9 @@ export interface StudioState {
   isSubmittingApproval: boolean;
   chaosMode: ChaosMode;
 
-  // Director Copilot (isolated per project!)
+  // Director Copilot (isolated per project; semantic inverse delta preserves subsequent manual edits!)
   messages: DirectorMessage[];
-  lastAppliedUndoGraph: { projectId: string; graph: CanvasGraph } | null;
+  lastAppliedUndoDelta: ProposalUndoDelta | null;
 
   toast: ToastNotice | null;
 
@@ -327,72 +334,75 @@ async function applyBatchOutcomesToProject(params: {
 
   await studioDb.runs.bulkPut(updatedRuns);
 
-  // Conditionally merge node outputs ONLY into the exact target project (tenantId + projectId)
+  // Conditionally merge node outputs ONLY into the exact target project inside the per-project lock
+  // (prevents racing with concurrent user edits across tabs — fixes Codex Second-Batch!)
   const storedProj = await studioDb.projects.get(projectId);
   let linkedNodeCount = 0;
   if (storedProj && storedProj.tenantId === tenantId) {
-    const targetGraph = structuredClone(storedProj.graph);
     const allProjectRuns = await studioDb.runs
       .where("projectId")
       .equals(projectId)
       .toArray();
     const runById = new Map(allProjectRuns.map((r) => [r.runId, r]));
 
-    for (const run of updatedRuns) {
-      if (run.status !== "succeeded") continue;
-      const node = targetGraph.nodes.find((n) => n.id === run.nodeId);
-      if (!node) continue;
+    await commitProjectMutation({
+      tenantId,
+      projectId,
+      expectedRevision: storedProj.graph.revision,
+      commutable: true,
+      revisionKind: "metadata_only",
+      mutate: (targetGraph, txNow) => {
+        let localLinked = 0;
+        for (const run of updatedRuns) {
+          if (run.status !== "succeeded") continue;
+          const node = targetGraph.nodes.find((n) => n.id === run.nodeId);
+          if (!node) continue;
 
-      // Compare base node inputDigest (works identically for full runs AND standalone enhance retries!)
-      const currentDigest = computeNodeInputDigest(targetGraph, node);
-      const expectedBaseDigest = run.baseInputDigest ?? run.inputDigest;
-      if (currentDigest !== expectedBaseDigest) continue;
+          // Compare base node inputDigest (works identically for full runs AND standalone enhance retries!)
+          const currentDigest = computeNodeInputDigest(targetGraph, node);
+          const expectedBaseDigest = run.baseInputDigest ?? run.inputDigest;
+          if (currentDigest !== expectedBaseDigest) continue;
 
-      if (node.activeRunId) {
-        const existingActive = runById.get(node.activeRunId);
-        // Replay idempotency invariant (Codex First-Batch C):
-        // If activeRunId ALREADY points to the SAME (batchId, remoteJobId) with identical artifacts,
-        // DO NOT overwrite activeRunId or node.updatedAt (protects downstream inputDigests!).
-        if (
-          existingActive &&
-          existingActive.batchId === run.batchId &&
-          existingActive.remoteJobId === run.remoteJobId &&
-          existingActive.artifactIds.orig === run.artifactIds.orig &&
-          existingActive.artifactIds.enhanced === run.artifactIds.enhanced
-        ) {
-          continue;
-        }
-        if (existingActive && existingActive.createdAt > run.createdAt) {
-          continue; // Late old run stays in history only!
-        }
-      }
+          if (node.activeRunId) {
+            const existingActive = runById.get(node.activeRunId);
+            // Replay idempotency invariant (Codex First-Batch C):
+            if (
+              existingActive &&
+              existingActive.batchId === run.batchId &&
+              existingActive.remoteJobId === run.remoteJobId &&
+              existingActive.artifactIds.orig === run.artifactIds.orig &&
+              existingActive.artifactIds.enhanced === run.artifactIds.enhanced
+            ) {
+              continue;
+            }
+            if (existingActive && existingActive.createdAt > run.createdAt) {
+              continue; // Late old run stays in history only!
+            }
+          }
 
-      node.activeRunId = run.runId;
-      if (run.op === "enhance") {
-        // Standalone enhance retry: preserve immutable original previewUrl; only attach enhanced result if succeeded!
-        if (!node.previewUrl && run.previewUrls?.orig) node.previewUrl = run.previewUrls.orig;
-        if (run.artifactIds.enhanced && run.previewUrls?.enhanced) {
-          node.enhancedPreviewUrl = run.previewUrls.enhanced;
-        } else {
-          node.enhancedPreviewUrl = undefined;
+          node.activeRunId = run.runId;
+          if (run.op === "enhance") {
+            if (!node.previewUrl && run.previewUrls?.orig) node.previewUrl = run.previewUrls.orig;
+            if (run.artifactIds.enhanced && run.previewUrls?.enhanced) {
+              node.enhancedPreviewUrl = run.previewUrls.enhanced;
+            } else {
+              node.enhancedPreviewUrl = undefined;
+            }
+          } else {
+            if (run.previewUrls?.orig) node.previewUrl = run.previewUrls.orig;
+            if (run.artifactIds.enhanced && run.previewUrls?.enhanced) {
+              node.enhancedPreviewUrl = run.previewUrls.enhanced;
+            } else {
+              node.enhancedPreviewUrl = undefined;
+            }
+          }
+          node.updatedAt = txNow;
+          localLinked += 1;
         }
-      } else {
-        if (run.previewUrls?.orig) node.previewUrl = run.previewUrls.orig;
-        // Codex truthfulness rule: if enhance failed (no enhanced artifactId), CLEAR stale enhancedPreviewUrl!
-        if (run.artifactIds.enhanced && run.previewUrls?.enhanced) {
-          node.enhancedPreviewUrl = run.previewUrls.enhanced;
-        } else {
-          node.enhancedPreviewUrl = undefined;
-        }
-      }
-      node.updatedAt = now;
-      linkedNodeCount += 1;
-    }
-
-    if (linkedNodeCount > 0) {
-      targetGraph.updatedAt = now;
-      await persistGraph(tenantId, targetGraph);
-    }
+        linkedNodeCount = localLinked;
+        return localLinked > 0 ? targetGraph : null;
+      },
+    });
   }
 
   return { updatedRuns, linkedNodeCount };
@@ -402,6 +412,13 @@ export const useStudioStore = create<StudioState>((set, get) => {
   // Listen for cross-tab gateway updates so Tab B reflects Tab A's balance & batches immediately!
   subscribeGatewaySync(() => {
     void get().refreshGatewayAndRuns();
+  });
+  // Listen for cross-tab project mutations so Tab B stays in sync with Tab A's edits (zero lost edits!)
+  subscribeProjectSync((ev) => {
+    const { tenantId, graph } = get();
+    if (ev.tenantId === tenantId && ev.projectId === graph.projectId && ev.revision > graph.revision) {
+      void get().refreshGatewayAndRuns();
+    }
   });
 
   const scheduleBatchPoll = (tenantId: string, projectId: string, batchId: string) => {
@@ -488,7 +505,7 @@ export const useStudioStore = create<StudioState>((set, get) => {
     chaosMode: "normal",
 
     messages: makeDefaultMessages("圣诞黏土微缩短片 · 四镜连续样片"),
-    lastAppliedUndoGraph: null,
+    lastAppliedUndoDelta: null,
     toast: null,
 
     refreshGatewayAndRuns: async () => {
@@ -569,7 +586,7 @@ export const useStudioStore = create<StudioState>((set, get) => {
         isSubmittingApproval: false,
         selectedNodeId: null,
         lastCreatedBatchNodeIds: [],
-        lastAppliedUndoGraph: null,
+        lastAppliedUndoDelta: null,
       }));
       await get().hydrate();
       const label = get().usage.label;
@@ -655,7 +672,7 @@ export const useStudioStore = create<StudioState>((set, get) => {
         activeExecutionIntentId: null,
         activeApproval: null,
         lastCreatedBatchNodeIds: [],
-        lastAppliedUndoGraph: null, // Strictly isolate undo across projects!
+        lastAppliedUndoDelta: null, // Strictly isolate undo across projects!
         messages: makeDefaultMessages(g.title),
       });
       get().pushToast("success", `已新建空白工程「${g.title}」（节点 ID 与撤销栈已完全独立）。`);
@@ -680,7 +697,7 @@ export const useStudioStore = create<StudioState>((set, get) => {
         activeExecutionIntentId: null,
         activeApproval: null,
         lastCreatedBatchNodeIds: [],
-        lastAppliedUndoGraph: null,
+        lastAppliedUndoDelta: null,
         messages: makeDefaultMessages(g.title),
       });
       get().pushToast("success", `已复制独立圣诞示例工程「${g.title}」。`);
@@ -704,48 +721,100 @@ export const useStudioStore = create<StudioState>((set, get) => {
         activeExecutionIntentId: null,
         activeApproval: null,
         lastCreatedBatchNodeIds: [],
-        lastAppliedUndoGraph: null, // Strictly isolate undo across projects!
+        lastAppliedUndoDelta: null, // Strictly isolate undo across projects!
         messages: makeDefaultMessages(row.graph.title),
       });
     },
 
     moveNodePosition: (nodeId, position) => {
       const { graph, tenantId } = get();
-      const next = structuredClone(graph);
-      const target = next.nodes.find((n) => n.id === nodeId);
+      const target = graph.nodes.find((n) => n.id === nodeId);
       if (!target) return;
-      target.position = position;
-      // Codex invariant: dragging nodes increments layoutRevision ONLY — NEVER contentRevision!
-      next.revision += 1;
-      next.layoutRevision += 1;
-      next.updatedAt = Date.now();
-      set({ graph: next });
-      void persistGraph(tenantId, next);
+      // Optimistic local state + lock-protected transactional commit (merges cleanly across tabs!)
+      const optimistic = structuredClone(graph);
+      const optTarget = optimistic.nodes.find((n) => n.id === nodeId);
+      if (optTarget) optTarget.position = position;
+      optimistic.revision += 1;
+      optimistic.layoutRevision += 1;
+      optimistic.updatedAt = Date.now();
+      set({ graph: optimistic });
+
+      void commitProjectMutation({
+        tenantId,
+        projectId: graph.projectId,
+        expectedRevision: graph.revision,
+        commutable: true,
+        revisionKind: "layout",
+        mutate: (latest) => {
+          const t = latest.nodes.find((n) => n.id === nodeId);
+          if (!t) return null;
+          t.position = position;
+          return latest;
+        },
+      }).then((res) => {
+        if (res.ok && get().graph.projectId === res.graph.projectId && get().tenantId === tenantId) {
+          set({ graph: res.graph });
+        }
+      });
     },
 
     updateNodeConfig: (nodeId, patch, title) => {
       const { graph, runs, tenantId } = get();
-      const next = structuredClone(graph);
-      const target = next.nodes.find((n) => n.id === nodeId);
+      const target = graph.nodes.find((n) => n.id === nodeId);
       if (!target) return;
-      if (title !== undefined) target.title = title;
-      target.config = {
-        ...(target.config as unknown as Record<string, unknown>),
+      const expectedNodeUpdatedAt = target.updatedAt;
+      const optimistic = structuredClone(graph);
+      const optTarget = optimistic.nodes.find((n) => n.id === nodeId)!;
+      if (title !== undefined) optTarget.title = title;
+      optTarget.config = {
+        ...(optTarget.config as unknown as Record<string, unknown>),
         ...patch,
       } as unknown as CanvasNode["config"];
-      target.updatedAt = Date.now();
-      next.revision += 1;
-      next.contentRevision += 1;
-      next.updatedAt = Date.now();
+      optTarget.updatedAt = Date.now();
+      optimistic.revision += 1;
+      optimistic.contentRevision += 1;
+      optimistic.updatedAt = Date.now();
 
       set({
-        graph: next,
-        runs: refreshRunStaleness(next, runs),
+        graph: optimistic,
+        runs: refreshRunStaleness(optimistic, runs),
         activeQuote: null,
         activeApproval: null,
         activeExecutionIntentId: null,
       });
-      void persistGraph(tenantId, next);
+
+      void commitProjectMutation({
+        tenantId,
+        projectId: graph.projectId,
+        expectedRevision: graph.revision,
+        commutable: true,
+        revisionKind: "content",
+        mutate: (latest, now) => {
+          const t = latest.nodes.find((n) => n.id === nodeId);
+          if (!t) return { reject: "目标节点已被另一标签页删除，已同步最新工程。" };
+          // If ANOTHER tab specifically edited THIS SAME node concurrently, surface conflict rather than overwriting!
+          if (latest.revision > graph.revision && t.updatedAt > expectedNodeUpdatedAt) {
+            return { reject: `节点「${t.title}」已在另一标签页被修改，已为您同步最新内容。` };
+          }
+          if (title !== undefined) t.title = title;
+          t.config = {
+            ...(t.config as unknown as Record<string, unknown>),
+            ...patch,
+          } as unknown as CanvasNode["config"];
+          t.updatedAt = now;
+          return latest;
+        },
+      }).then((res) => {
+        if (get().graph.projectId !== graph.projectId || get().tenantId !== tenantId) return;
+        if (res.ok) {
+          set({ graph: res.graph, runs: refreshRunStaleness(res.graph, get().runs) });
+        } else {
+          if (res.latestGraph) {
+            set({ graph: res.latestGraph, runs: refreshRunStaleness(res.latestGraph, get().runs) });
+          }
+          get().pushToast("warning", res.reason);
+        }
+      });
     },
 
     toggleGridCell: (nodeId, cellIndex) => {
@@ -772,41 +841,47 @@ export const useStudioStore = create<StudioState>((set, get) => {
       const now = Date.now();
       const count = graph.nodes.filter((n) => n.kind === kind).length + 1;
       const alias = `${kind}_${count}_${now.toString(36).slice(-3)}`;
-      const plan: PlanCanvasPayload = {
-        baseRevision: graph.contentRevision,
-        ops: [
-          {
-            op: "create",
-            alias,
-            kind,
-            title:
-              kind === "camera"
-                ? `摄影机预设 ${count}`
-                : kind === "image"
-                  ? `高清画面 ${count}`
-                  : kind === "video"
-                    ? `视频片段 ${count}`
-                    : kind === "script"
-                      ? `剧本卡 ${count}`
-                      : kind === "master"
-                        ? `合片母带 ${count}`
-                        : `参考素材 ${count}`,
-            prompt: kind === "image" || kind === "video" ? "温暖棚拍电影质感，画面细节清晰" : undefined,
-          },
-        ],
-      };
-      const res = validateAndApplyPlanOps(graph, plan, now);
-      if (!res.ok || !res.nextGraph) return;
-      const created = res.nextGraph.nodes[res.nextGraph.nodes.length - 1]!;
-      set({
-        graph: res.nextGraph,
-        selectedNodeId: created.id,
-        rightTab: "inspector",
-        activeQuote: null,
-        activeApproval: null,
+      const title =
+        kind === "camera"
+          ? `摄影机预设 ${count}`
+          : kind === "image"
+            ? `高清画面 ${count}`
+            : kind === "video"
+              ? `视频片段 ${count}`
+              : kind === "script"
+                ? `剧本卡 ${count}`
+                : kind === "master"
+                  ? `合片母带 ${count}`
+                  : `参考素材 ${count}`;
+      const prompt = kind === "image" || kind === "video" ? "温暖棚拍电影质感，画面细节清晰" : undefined;
+
+      void commitProjectMutation({
+        tenantId,
+        projectId: graph.projectId,
+        expectedRevision: graph.revision,
+        commutable: true,
+        revisionKind: "content",
+        mutate: (latest, txNow) => {
+          const res = validateAndApplyPlanOps(
+            latest,
+            { baseRevision: latest.contentRevision, ops: [{ op: "create", alias, kind, title, prompt }] },
+            txNow,
+          );
+          if (!res.ok || !res.nextGraph) return { reject: res.issues?.[0]?.reason ?? "添加节点失败" };
+          return res.nextGraph;
+        },
+      }).then((res) => {
+        if (!res.ok || get().graph.projectId !== graph.projectId) return;
+        const created = res.graph.nodes.find((n) => n.alias === alias);
+        set({
+          graph: res.graph,
+          selectedNodeId: created?.id ?? get().selectedNodeId,
+          rightTab: "inspector",
+          activeQuote: null,
+          activeApproval: null,
+        });
+        if (created) get().pushToast("success", `已添加节点「${created.title}」。`);
       });
-      void persistGraph(tenantId, res.nextGraph);
-      get().pushToast("success", `已添加节点「${created.title}」。`);
     },
 
     connectNodes: (sourceId, targetId, targetHandle) => {
@@ -814,194 +889,278 @@ export const useStudioStore = create<StudioState>((set, get) => {
       const src = graph.nodes.find((n) => n.id === sourceId);
       const dst = graph.nodes.find((n) => n.id === targetId);
       if (!src || !dst) return;
-      const res = validateAndApplyPlanOps(graph, {
-        baseRevision: graph.contentRevision,
-        ops: [{ op: "connect", from: src.alias, to: dst.alias, port: targetHandle }],
+      void commitProjectMutation({
+        tenantId,
+        projectId: graph.projectId,
+        expectedRevision: graph.revision,
+        commutable: true,
+        revisionKind: "content",
+        mutate: (latest, txNow) => {
+          const s = latest.nodes.find((n) => n.id === sourceId);
+          const d = latest.nodes.find((n) => n.id === targetId);
+          if (!s || !d) return { reject: "源或目标节点已不存在" };
+          const res = validateAndApplyPlanOps(
+            latest,
+            { baseRevision: latest.contentRevision, ops: [{ op: "connect", from: s.alias, to: d.alias, port: targetHandle }] },
+            txNow,
+          );
+          if (!res.ok || !res.nextGraph) return { reject: res.issues?.[0]?.reason ?? "无法建立连线" };
+          return res.nextGraph;
+        },
+      }).then((res) => {
+        if (get().graph.projectId !== graph.projectId) return;
+        if (!res.ok) {
+          get().pushToast("error", res.reason);
+          return;
+        }
+        set({
+          graph: res.graph,
+          runs: refreshRunStaleness(res.graph, get().runs),
+          activeQuote: null,
+          activeApproval: null,
+        });
       });
-      if (!res.ok || !res.nextGraph) {
-        get().pushToast("error", res.issues?.[0]?.reason ?? "无法建立连线");
-        return;
-      }
-      set({
-        graph: res.nextGraph,
-        runs: refreshRunStaleness(res.nextGraph, get().runs),
-        activeQuote: null,
-        activeApproval: null,
-      });
-      void persistGraph(tenantId, res.nextGraph);
     },
 
     deleteNode: (nodeId) => {
       const { graph, tenantId } = get();
       const target = graph.nodes.find((n) => n.id === nodeId);
       if (!target) return;
-      const res = validateAndApplyPlanOps(graph, {
-        baseRevision: graph.contentRevision,
-        ops: [{ op: "delete", alias: target.alias }],
+      void commitProjectMutation({
+        tenantId,
+        projectId: graph.projectId,
+        expectedRevision: graph.revision,
+        commutable: true,
+        revisionKind: "content",
+        mutate: (latest, txNow) => {
+          const t = latest.nodes.find((n) => n.id === nodeId);
+          if (!t) return null;
+          const res = validateAndApplyPlanOps(
+            latest,
+            { baseRevision: latest.contentRevision, ops: [{ op: "delete", alias: t.alias }] },
+            txNow,
+          );
+          if (!res.ok || !res.nextGraph) return { reject: res.issues?.[0]?.reason ?? "删除节点失败" };
+          return res.nextGraph;
+        },
+      }).then((res) => {
+        if (!res.ok || get().graph.projectId !== graph.projectId) return;
+        set({
+          graph: res.graph,
+          selectedNodeId: null,
+          lastCreatedBatchNodeIds: get().lastCreatedBatchNodeIds.filter((id) => id !== nodeId),
+          activeQuote: null,
+          activeApproval: null,
+        });
+        get().pushToast("info", `已删除节点「${target.title}」。`);
       });
-      if (!res.ok || !res.nextGraph) return;
-      set({
-        graph: res.nextGraph,
-        selectedNodeId: null,
-        lastCreatedBatchNodeIds: get().lastCreatedBatchNodeIds.filter((id) => id !== nodeId),
-        activeQuote: null,
-        activeApproval: null,
-      });
-      void persistGraph(tenantId, res.nextGraph);
-      get().pushToast("info", `已删除节点「${target.title}」。`);
     },
 
     expandGridNode: (gridNodeId) => {
       const { graph, tenantId } = get();
-      const plan = buildExpandGridPlan(graph, gridNodeId);
-      if (!plan) {
-        get().pushToast("warning", "请至少勾选 1 个宫格，或对应高清关键帧节点已存在。");
-        return;
-      }
-      const res = validateAndApplyPlanOps(graph, plan);
-      if (!res.ok || !res.nextGraph) {
-        get().pushToast("error", res.issues?.[0]?.reason ?? "拆格失败");
-        return;
-      }
-      set({
-        graph: res.nextGraph,
-        lastAppliedUndoGraph: { projectId: graph.projectId, graph },
+      let delta: ProposalUndoDelta | null = null;
+      let touchedCount = 0;
+
+      void commitProjectMutation({
+        tenantId,
+        projectId: graph.projectId,
+        expectedRevision: graph.revision,
+        commutable: true,
+        revisionKind: "content",
+        mutate: (latest, txNow) => {
+          const plan = buildExpandGridPlan(latest, gridNodeId);
+          if (!plan) return { reject: "请至少勾选 1 个宫格，或对应高清关键帧节点已存在。" };
+          const res = validateAndApplyPlanOps(latest, plan, txNow);
+          if (!res.ok || !res.nextGraph) return { reject: res.issues?.[0]?.reason ?? "拆格失败" };
+          delta = computeProposalUndoDelta(latest, res.nextGraph);
+          touchedCount = res.touchedAliases?.length ?? 0;
+          return res.nextGraph;
+        },
+      }).then((res) => {
+        if (get().graph.projectId !== graph.projectId) return;
+        if (!res.ok) {
+          get().pushToast("warning", res.reason);
+          return;
+        }
+        set({ graph: res.graph, lastAppliedUndoDelta: delta });
+        get().pushToast("success", `已按所选宫格创建 ${touchedCount} 个独立高清重绘节点（未自动扣费）。`);
       });
-      void persistGraph(tenantId, res.nextGraph);
-      get().pushToast("success", `已按所选宫格创建 ${res.touchedAliases?.length ?? 0} 个独立高清重绘节点（未自动扣费）。`);
     },
 
     createVideoSeriesFromKeyframes: (mode) => {
       const { graph, tenantId } = get();
-      const kfs = graph.nodes.filter((n) => n.kind === "image" && !(n.config as { isGrid?: boolean }).isGrid);
-      const prevIds = new Set(graph.nodes.map((n) => n.id));
-      const plan = buildVideoSeriesPlan(
-        graph,
-        kfs.map((k) => k.alias),
-        mode,
-      );
-      if (!plan) {
-        get().pushToast("warning", "当前关键帧对应的视频节点已存在，或关键帧数量不足。");
-        return;
-      }
-      const res = validateAndApplyPlanOps(graph, plan);
-      if (!res.ok || !res.nextGraph) {
-        get().pushToast("error", res.issues?.[0]?.reason ?? "串联视频失败");
-        return;
-      }
-      const newlyCreatedIds = res.nextGraph.nodes
-        .filter((n) => n.kind === "video" && !prevIds.has(n.id))
-        .map((n) => n.id);
+      let delta: ProposalUndoDelta | null = null;
+      let newlyCreatedIds: string[] = [];
 
-      set({
-        graph: res.nextGraph,
-        lastCreatedBatchNodeIds: newlyCreatedIds,
-        lastAppliedUndoGraph: { projectId: graph.projectId, graph },
+      void commitProjectMutation({
+        tenantId,
+        projectId: graph.projectId,
+        expectedRevision: graph.revision,
+        commutable: true,
+        revisionKind: "content",
+        mutate: (latest, txNow) => {
+          const kfs = latest.nodes.filter((n) => n.kind === "image" && !(n.config as { isGrid?: boolean }).isGrid);
+          const prevIds = new Set(latest.nodes.map((n) => n.id));
+          const plan = buildVideoSeriesPlan(latest, kfs.map((k) => k.alias), mode);
+          if (!plan) return { reject: "当前关键帧对应的视频节点已存在，或关键帧数量不足。" };
+          const res = validateAndApplyPlanOps(latest, plan, txNow);
+          if (!res.ok || !res.nextGraph) return { reject: res.issues?.[0]?.reason ?? "串联视频失败" };
+          newlyCreatedIds = res.nextGraph.nodes
+            .filter((n) => n.kind === "video" && !prevIds.has(n.id))
+            .map((n) => n.id);
+          delta = computeProposalUndoDelta(latest, res.nextGraph);
+          return res.nextGraph;
+        },
+      }).then((res) => {
+        if (get().graph.projectId !== graph.projectId) return;
+        if (!res.ok) {
+          get().pushToast("warning", res.reason);
+          return;
+        }
+        set({
+          graph: res.graph,
+          lastCreatedBatchNodeIds: newlyCreatedIds,
+          lastAppliedUndoDelta: delta,
+        });
+        get().pushToast(
+          "success",
+          mode === "continuous_fl2va"
+            ? `已新增 ${newlyCreatedIds.length} 段连续首尾帧视频，可直接「询价本批新建」或同步到时间线。`
+            : `已新增 ${newlyCreatedIds.length} 段独立分镜视频（未压缩镜数），可直接「询价本批新建」或同步到时间线。`,
+        );
       });
-      void persistGraph(tenantId, res.nextGraph);
-      get().pushToast(
-        "success",
-        mode === "continuous_fl2va"
-          ? `已新增 ${newlyCreatedIds.length} 段连续首尾帧视频，可直接「询价本批新建」或同步到时间线。`
-          : `已新增 ${newlyCreatedIds.length} 段独立分镜视频（未压缩镜数），可直接「询价本批新建」或同步到时间线。`,
-      );
     },
 
     syncVideoNodesToTimeline: (nodeIds, strategy) => {
       const { graph, tenantId } = get();
-      const next = structuredClone(graph);
-      const nodeMap = new Map(next.nodes.map((n) => [n.id, n]));
-      const baseClips = strategy === "replace" ? [] : [...next.timeline.clips];
-      const now = Date.now();
-      for (const nid of nodeIds) {
-        const node = nodeMap.get(nid);
-        if (!node || node.kind !== "video") continue;
-        const sec = (node.config as { seconds?: number }).seconds ?? 5;
-        baseClips.push({
-          clipId: `clip_${now.toString(36)}_${baseClips.length}`,
-          sourceNodeId: node.id,
-          artifactVariant: node.enhancedPreviewUrl ? "enhanced" : "orig",
-          label: node.title,
-          trimStartSec: 0,
-          trimEndSec: sec,
-          order: baseClips.length,
-          transitionAfter: { type: "xfade", durationSec: 0.5 },
-        });
-      }
-      if (baseClips.length > 0) {
-        baseClips[baseClips.length - 1]!.transitionAfter = { type: "cut", durationSec: 0 };
-      }
-      next.timeline.clips = baseClips.map((c, idx) => ({ ...c, order: idx }));
-      next.revision += 1;
-      next.contentRevision += 1;
-      next.updatedAt = now;
-      set({ graph: next, activeQuote: null, activeApproval: null });
-      void persistGraph(tenantId, next);
-      get().pushToast(
-        "success",
-        strategy === "replace"
-          ? `已用所选 ${nodeIds.length} 段替换时间线。`
-          : `已将所选 ${nodeIds.length} 段追加到时间线末尾。`,
-      );
+      void commitProjectMutation({
+        tenantId,
+        projectId: graph.projectId,
+        expectedRevision: graph.revision,
+        commutable: true,
+        revisionKind: "content",
+        mutate: (latest, now) => {
+          const nodeMap = new Map(latest.nodes.map((n) => [n.id, n]));
+          const baseClips = strategy === "replace" ? [] : [...latest.timeline.clips];
+          for (const nid of nodeIds) {
+            const node = nodeMap.get(nid);
+            if (!node || node.kind !== "video") continue;
+            const sec = (node.config as { seconds?: number }).seconds ?? 5;
+            baseClips.push({
+              clipId: `clip_${now.toString(36)}_${baseClips.length}`,
+              sourceNodeId: node.id,
+              artifactVariant: node.enhancedPreviewUrl ? "enhanced" : "orig",
+              label: node.title,
+              trimStartSec: 0,
+              trimEndSec: sec,
+              order: baseClips.length,
+              transitionAfter: { type: "xfade", durationSec: 0.5 },
+            });
+          }
+          if (baseClips.length > 0) {
+            baseClips[baseClips.length - 1]!.transitionAfter = { type: "cut", durationSec: 0 };
+          }
+          latest.timeline.clips = baseClips.map((c, idx) => ({ ...c, order: idx }));
+          return latest;
+        },
+      }).then((res) => {
+        if (!res.ok || get().graph.projectId !== graph.projectId) return;
+        set({ graph: res.graph, activeQuote: null, activeApproval: null });
+        get().pushToast(
+          "success",
+          strategy === "replace"
+            ? `已用所选 ${nodeIds.length} 段替换时间线。`
+            : `已将所选 ${nodeIds.length} 段追加到时间线末尾。`,
+        );
+      });
     },
 
     duplicateTimelineClip: (clipId) => {
       const { graph, tenantId } = get();
-      const next = structuredClone(graph);
-      const src = next.timeline.clips.find((c) => c.clipId === clipId);
-      if (!src) return;
-      const copy: TimelineClip = {
-        ...structuredClone(src),
-        clipId: `clip_${Date.now().toString(36)}`,
-        label: `${src.label}（复用裁段）`,
-        trimStartSec: Math.min(src.trimEndSec - 1, src.trimStartSec + 1),
-        order: next.timeline.clips.length,
-        transitionAfter: { type: "cut", durationSec: 0 },
-      };
-      next.timeline.clips.push(copy);
-      next.revision += 1;
-      next.contentRevision += 1;
-      next.updatedAt = Date.now();
-      set({ graph: next, activeQuote: null, activeApproval: null });
-      void persistGraph(tenantId, next);
-      get().pushToast("success", "已复用同一素材片段，可独立调整起止裁点。");
+      void commitProjectMutation({
+        tenantId,
+        projectId: graph.projectId,
+        expectedRevision: graph.revision,
+        commutable: true,
+        revisionKind: "content",
+        mutate: (latest, now) => {
+          const src = latest.timeline.clips.find((c) => c.clipId === clipId);
+          if (!src) return { reject: "源裁段已不存在" };
+          const copy: TimelineClip = {
+            ...structuredClone(src),
+            clipId: `clip_${now.toString(36)}_${Math.random().toString(36).slice(2, 5)}`,
+            label: `${src.label}（复用裁段）`,
+            trimStartSec: Math.min(src.trimEndSec - 1, src.trimStartSec + 1),
+            order: latest.timeline.clips.length,
+            transitionAfter: { type: "cut", durationSec: 0 },
+          };
+          latest.timeline.clips.push(copy);
+          return latest;
+        },
+      }).then((res) => {
+        if (!res.ok || get().graph.projectId !== graph.projectId) return;
+        set({ graph: res.graph, activeQuote: null, activeApproval: null });
+        get().pushToast("success", "已复用同一素材片段，可独立调整起止裁点。");
+      });
     },
 
     updateTimelineClip: (clipId, patch) => {
       const { graph, tenantId } = get();
-      const next = structuredClone(graph);
-      const target = next.timeline.clips.find((c) => c.clipId === clipId);
-      if (!target) return;
-      Object.assign(target, patch);
-      next.revision += 1;
-      next.contentRevision += 1;
-      next.updatedAt = Date.now();
-      set({ graph: next, activeQuote: null, activeApproval: null });
-      void persistGraph(tenantId, next);
+      void commitProjectMutation({
+        tenantId,
+        projectId: graph.projectId,
+        expectedRevision: graph.revision,
+        commutable: true,
+        revisionKind: "content",
+        mutate: (latest) => {
+          const target = latest.timeline.clips.find((c) => c.clipId === clipId);
+          if (!target) return null;
+          Object.assign(target, patch);
+          return latest;
+        },
+      }).then((res) => {
+        if (!res.ok || get().graph.projectId !== graph.projectId) return;
+        set({ graph: res.graph, activeQuote: null, activeApproval: null });
+      });
     },
 
     removeTimelineClip: (clipId) => {
       const { graph, tenantId } = get();
-      const next = structuredClone(graph);
-      next.timeline.clips = next.timeline.clips
-        .filter((c) => c.clipId !== clipId)
-        .map((c, idx) => ({ ...c, order: idx }));
-      next.revision += 1;
-      next.contentRevision += 1;
-      next.updatedAt = Date.now();
-      set({ graph: next, activeQuote: null, activeApproval: null });
-      void persistGraph(tenantId, next);
+      void commitProjectMutation({
+        tenantId,
+        projectId: graph.projectId,
+        expectedRevision: graph.revision,
+        commutable: true,
+        revisionKind: "content",
+        mutate: (latest) => {
+          latest.timeline.clips = latest.timeline.clips
+            .filter((c) => c.clipId !== clipId)
+            .map((c, idx) => ({ ...c, order: idx }));
+          return latest;
+        },
+      }).then((res) => {
+        if (!res.ok || get().graph.projectId !== graph.projectId) return;
+        set({ graph: res.graph, activeQuote: null, activeApproval: null });
+      });
     },
 
     setAudioTrack: (track) => {
       const { graph, tenantId } = get();
-      const next = structuredClone(graph);
-      next.timeline.audioTrack = track;
-      next.revision += 1;
-      next.contentRevision += 1;
-      next.updatedAt = Date.now();
-      set({ graph: next, activeQuote: null, activeApproval: null });
-      void persistGraph(tenantId, next);
+      // Commutable across tabs: attaching audio on Tab 2 cleanly merges on top of Tab 1's clip edits!
+      void commitProjectMutation({
+        tenantId,
+        projectId: graph.projectId,
+        expectedRevision: graph.revision,
+        commutable: true,
+        revisionKind: "content",
+        mutate: (latest) => {
+          latest.timeline.audioTrack = track;
+          return latest;
+        },
+      }).then((res) => {
+        if (!res.ok || get().graph.projectId !== graph.projectId) return;
+        set({ graph: res.graph, activeQuote: null, activeApproval: null });
+      });
     },
 
     sendDirectorPrompt: (prompt, simulateRepairCase) => {
@@ -1167,40 +1326,72 @@ export const useStudioStore = create<StudioState>((set, get) => {
       const { graph, messages, tenantId } = get();
       const targetMsg = messages.find((m) => m.id === messageId);
       if (!targetMsg?.proposal || targetMsg.proposal.applied) return;
+      const plan = targetMsg.proposal.plan;
+      let delta: ProposalUndoDelta | null = null;
 
-      // Codex P0 #4: STRICT baseRevision check — NEVER silently overwrite baseRevision!
-      const res = validateAndApplyPlanOps(graph, targetMsg.proposal.plan);
-      if (!res.ok || !res.nextGraph) {
-        get().pushToast("error", res.issues?.[0]?.reason ?? "提案基线版本已过期，请基于最新画布重新生成提案。");
-        return;
-      }
-      set({
-        graph: res.nextGraph,
-        lastAppliedUndoGraph: { projectId: graph.projectId, graph },
-        messages: messages.map((m) =>
-          m.id === messageId && m.proposal
-            ? { ...m, proposal: { ...m.proposal, applied: true } }
-            : m,
-        ),
+      // Codex P0 #4 + Second-Batch: STRICT baseRevision check inside transactional lock,
+      // storing a semantic inverse delta (NEVER clobbers subsequent manual edits on undo!).
+      void commitProjectMutation({
+        tenantId,
+        projectId: graph.projectId,
+        expectedRevision: graph.revision,
+        commutable: false,
+        revisionKind: "content",
+        mutate: (latest, txNow) => {
+          const res = validateAndApplyPlanOps(latest, plan, txNow);
+          if (!res.ok || !res.nextGraph) {
+            return { reject: res.issues?.[0]?.reason ?? "提案基线版本已过期，请基于最新画布重新生成提案。" };
+          }
+          delta = computeProposalUndoDelta(latest, res.nextGraph);
+          return res.nextGraph;
+        },
+      }).then((res) => {
+        if (get().graph.projectId !== graph.projectId) return;
+        if (!res.ok) {
+          if (res.latestGraph) set({ graph: res.latestGraph });
+          get().pushToast("error", res.reason);
+          return;
+        }
+        set({
+          graph: res.graph,
+          lastAppliedUndoDelta: delta,
+          messages: get().messages.map((m) =>
+            m.id === messageId && m.proposal
+              ? { ...m, proposal: { ...m.proposal, applied: true } }
+              : m,
+          ),
+        });
+        get().pushToast("success", "已应用导演画布提案（撤销时保留后续手工修改，未触发扣费）。");
       });
-      void persistGraph(tenantId, res.nextGraph);
-      get().pushToast("success", "已应用导演画布提案（可撤销，尚未触发任何扣费）。");
     },
 
     undoLastProposal: () => {
-      const { lastAppliedUndoGraph, graph, tenantId } = get();
-      if (!lastAppliedUndoGraph || lastAppliedUndoGraph.projectId !== graph.projectId) {
-        set({ lastAppliedUndoGraph: null });
+      const { lastAppliedUndoDelta, graph, tenantId } = get();
+      if (!lastAppliedUndoDelta || lastAppliedUndoDelta.projectId !== graph.projectId) {
+        set({ lastAppliedUndoDelta: null });
         return;
       }
-      set({
-        graph: lastAppliedUndoGraph.graph,
-        lastAppliedUndoGraph: null,
-        activeQuote: null,
-        activeApproval: null,
+      const deltaToReverse = lastAppliedUndoDelta;
+      void commitProjectMutation({
+        tenantId,
+        projectId: graph.projectId,
+        expectedRevision: graph.revision,
+        commutable: true,
+        revisionKind: "content",
+        mutate: (latest, now) => applySemanticUndoDelta(latest, deltaToReverse, now),
+      }).then((res) => {
+        if (!res.ok || get().graph.projectId !== graph.projectId) return;
+        set({
+          graph: res.graph,
+          lastAppliedUndoDelta: null,
+          activeQuote: null,
+          activeApproval: null,
+        });
+        get().pushToast(
+          "info",
+          `已语义撤销上次画布提案（版本递增至 r${res.graph.contentRevision}，保留所有后续手工修改）。`,
+        );
       });
-      void persistGraph(tenantId, lastAppliedUndoGraph.graph);
-      get().pushToast("info", "已撤销当前工程的上一次画布提案变更。");
     },
 
     requestQuoteForNodes: async (nodeIds, forceNewIntent = false, enhanceSpecs) => {
@@ -1628,13 +1819,12 @@ export const useStudioStore = create<StudioState>((set, get) => {
         const res = await importFullProjectZip(bytes);
         if (!res.ok) return { ok: false, message: res.error };
 
-        // Codex P0 #5: Atomically persist restored asset blobs into IndexedDB and bind graph refs!
-        const boundGraph = await persistImportedAssets({
+        // Codex Second-Batch: Atomically persist immutable content-addressed blobs + new project in ONE Dexie transaction!
+        const boundGraph = await importProjectAndAssetsAtomically({
           tenantId,
           graph: res.data.graph,
           restoredAssets: res.data.restoredAssets,
         });
-        await persistGraph(tenantId, boundGraph);
         const allRows = await studioDb.projects.where("tenantId").equals(tenantId).reverse().sortBy("updatedAt");
         const resolvedAssetUrls = await resolveGraphAssetUrls(tenantId, boundGraph);
 
@@ -1643,7 +1833,7 @@ export const useStudioStore = create<StudioState>((set, get) => {
           resolvedAssetUrls,
           projects: allRows.map((r) => ({ projectId: r.projectId, title: r.title, updatedAt: r.updatedAt })),
           selectedNodeId: boundGraph.nodes[0]?.id ?? null,
-          lastAppliedUndoGraph: null,
+          lastAppliedUndoDelta: null,
           activeQuote: null,
           activeApproval: null,
           messages: makeDefaultMessages(boundGraph.title),
@@ -1669,7 +1859,7 @@ export const useStudioStore = create<StudioState>((set, get) => {
         resolvedAssetUrls: {},
         projects: allRows.map((r) => ({ projectId: r.projectId, title: r.title, updatedAt: r.updatedAt })),
         selectedNodeId: res.data.graph.nodes[0]?.id ?? null,
-        lastAppliedUndoGraph: null,
+        lastAppliedUndoDelta: null,
         activeQuote: null,
         activeApproval: null,
         messages: makeDefaultMessages(res.data.graph.title),
