@@ -26,12 +26,12 @@ Gradle 自动读取环境变量或被 `.gitignore` 忽略的 `apps/web/android/s
 cd apps/web
 bun run android:sync
 
-# 2. 使用 JDK 21 编译并签名当前版本（默认 0.2.0-beta.1 / 20001）
+# 2. 使用 JDK 21 编译并签名当前版本（默认 0.2.0-beta.2 / 20003）
 cd android
 ./gradlew assembleRelease --no-daemon
 
 # 3. 编译下一内测覆盖升级包示例（保持同一签名密钥，递增版本号）
-./gradlew assembleRelease -PdeerVersionCode=20002 -PdeerVersionName=0.2.0-beta.2 --no-daemon
+./gradlew assembleRelease -PdeerVersionCode=20004 -PdeerVersionName=0.2.0-beta.3 --no-daemon
 
 # 4. 验签与校验 SHA-256
 apksigner verify --verbose --print-certs app/build/outputs/apk/release/app-release.apk
