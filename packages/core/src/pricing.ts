@@ -1,0 +1,486 @@
+import type {
+  AspectRatio,
+  CanvasGraph,
+  CanvasNode,
+  EnhanceMode,
+  GatewayCapabilities,
+  ImageNodeConfig,
+  MasterNodeConfig,
+  VideoNodeConfig,
+} from "./schema";
+
+/**
+ * Canonical integer accounting unit: 1 支 (30s fast video) === 30,000 weightedMs.
+ * All quoting, reservation, settlement, release, and batch summation stay strictly
+ * in exact integers; conversion to display "支" happens ONLY at presentation time.
+ */
+export const UNIT_WEIGHTED_MS = 30_000 as const;
+
+export const PRICE_VERSION = "2026-12-26.v1.7-integer-wms" as const;
+
+/** Exact integer multipliers scaled by 1000 (1.0x = 1000 ms per second). */
+export const ROUTE_MS_PER_SEC: Record<string, number> = {
+  fast: 1_000,
+  cinema: 1_800,
+  omni: 6_000,
+  omni_544p: 3_500,
+  ref: 4_500,
+};
+
+/** Exact integer extra weightedMs per second for inline SeedVR2 enhancement. */
+export const INLINE_ENHANCE_MS_PER_SEC: Record<EnhanceMode, number> = {
+  none: 0,
+  "1080p_master": 800,
+  "2k": 1_000,
+  "4k": 1_500,
+};
+
+/** Standalone post-enhance pricing per second (distinct from inline enhance). */
+export const STANDALONE_ENHANCE_MS_PER_SEC: Record<EnhanceMode, number> = {
+  none: 0,
+  "1080p_master": 800,
+  "2k": 1_000,
+  "4k": 1_500,
+};
+
+/** Image generation exact weightedMs: 0.05 支 = 1,500 wms, 0.10 支 = 3,000 wms. */
+export const IMAGE_TEXT_WEIGHTED_MS = 1_500 as const;
+export const IMAGE_REF_WEIGHTED_MS = 3_000 as const;
+
+export const DEFAULT_CAPABILITIES: GatewayCapabilities = {
+  version: "1.7.0-m1a-sim",
+  routes: {
+    fast: true,
+    cinema: true,
+    omni: true,
+    ref: false, // Explicitly disabled until Ref2VA weights are deployed
+  },
+  disallowedCombinations: [
+    {
+      code: "DISALLOWED_REF_PLUS_FL2VA",
+      reason: "当前集群未开放主体参考(ref)与首尾帧(FL2VA)同时混传，请仅保留一种参考输入。",
+    },
+  ],
+  enhance: {
+    enabled: true,
+    modelName: "SeedVR2-7B-Sharp",
+    maxUploadMiB: 50,
+    // Until vertical/square v2.1.0 is live-verified in M1b, only 16:9 is verified for SeedVR2.
+    verifiedRatios: ["16:9"],
+  },
+  artifactTtlHours: 72,
+  priceVersion: PRICE_VERSION,
+};
+
+export interface QuoteLineItem {
+  nodeId: string;
+  nodeAlias: string;
+  nodeTitle: string;
+  op: "image" | "video" | "enhance" | "merge";
+  requestedRoute: string;
+  resolvedRoute: string;
+  resolvedModel: string;
+  routeChanged: boolean;
+  routeChangeReason?: string;
+  inputDigest: string;
+  baseWeightedMs: number;
+  enhanceWeightedMs: number;
+  totalWeightedMs: number;
+  feeBreakdown: Array<{
+    feeKind: "image" | "video_base" | "enhance" | "merge";
+    label: string;
+    weightedMs: number;
+  }>;
+}
+
+export interface ServerQuote {
+  quoteId: string;
+  tenantId: string;
+  projectId: string;
+  contentRevision: number;
+  priceVersion: string;
+  items: QuoteLineItem[];
+  totalWeightedMs: number;
+  displayUnits: string;
+  createdAt: number;
+  expiresAt: number;
+  quoteToken: string;
+}
+
+export interface QuoteError {
+  code:
+    | "DISALLOWED_REF_PLUS_FL2VA"
+    | "ROUTE_UNAVAILABLE"
+    | "UNVERIFIED_ENHANCE_RATIO"
+    | "INVALID_NODE_OP"
+    | "EMPTY_BATCH";
+  nodeId?: string;
+  message: string;
+}
+
+/** Formats exact integer weightedMs to display "支" ONLY at UI boundaries. */
+export function formatUnits(weightedMs: number, decimals = 2): string {
+  if (!Number.isInteger(weightedMs)) {
+    throw new Error(`weightedMs must be an integer, got ${weightedMs}`);
+  }
+  const units = weightedMs / UNIT_WEIGHTED_MS;
+  return units.toFixed(decimals);
+}
+
+/** Stable deterministic string digest (FNV-1a 64-bit hex) for browser + Bun compatibility. */
+export function stableDigest(value: unknown): string {
+  const canonical = canonicalJson(value);
+  let h1 = 0x811c9dc5;
+  let h2 = 0x811c9dc5;
+  for (let i = 0; i < canonical.length; i++) {
+    const c = canonical.charCodeAt(i);
+    h1 ^= c;
+    h1 = Math.imul(h1, 0x01000193);
+    h2 ^= c ^ (i & 0xff);
+    h2 = Math.imul(h2, 0x01000193);
+  }
+  return (
+    ((h1 >>> 0).toString(16).padStart(8, "0")) +
+    ((h2 >>> 0).toString(16).padStart(8, "0"))
+  );
+}
+
+function canonicalJson(val: unknown): string {
+  if (val === null || typeof val !== "object") return JSON.stringify(val);
+  if (Array.isArray(val)) return "[" + val.map(canonicalJson).join(",") + "]";
+  const keys = Object.keys(val as Record<string, unknown>).sort();
+  return (
+    "{" +
+    keys
+      .map((k) => JSON.stringify(k) + ":" + canonicalJson((val as Record<string, unknown>)[k]))
+      .join(",") +
+    "}"
+  );
+}
+
+export interface ResolvedNodeInputs {
+  hasFirstFrame: boolean;
+  hasLastFrame: boolean;
+  hasSourceAudio: boolean;
+  referenceCount: number;
+  upstreamClipCount: number;
+  upstreamDigests: Array<{ edgeId: string; sourceId: string; handle: string; activeRunId?: string; previewUrl?: string }>;
+}
+
+export function inspectNodeInputs(graph: CanvasGraph, nodeId: string): ResolvedNodeInputs {
+  const incoming = graph.edges.filter((e) => e.target === nodeId);
+  const nodeMap = new Map(graph.nodes.map((n) => [n.id, n]));
+  let hasFirstFrame = false;
+  let hasLastFrame = false;
+  let hasSourceAudio = false;
+  let referenceCount = 0;
+  let upstreamClipCount = 0;
+  const upstreamDigests: ResolvedNodeInputs["upstreamDigests"] = [];
+
+  for (const edge of incoming) {
+    const src = nodeMap.get(edge.source);
+    if (!src) continue;
+    if (edge.targetHandle === "firstFrame") hasFirstFrame = true;
+    if (edge.targetHandle === "lastFrame") hasLastFrame = true;
+    if (edge.targetHandle === "sourceAudio") hasSourceAudio = true;
+    if (edge.targetHandle === "reference") referenceCount += 1;
+    if (edge.targetHandle === "clips") upstreamClipCount += 1;
+    upstreamDigests.push({
+      edgeId: edge.id,
+      sourceId: src.id,
+      handle: edge.targetHandle,
+      activeRunId: src.activeRunId,
+      previewUrl: src.previewUrl,
+    });
+  }
+
+  upstreamDigests.sort((a, b) => a.edgeId.localeCompare(b.edgeId));
+  return {
+    hasFirstFrame,
+    hasLastFrame,
+    hasSourceAudio,
+    referenceCount,
+    upstreamClipCount,
+    upstreamDigests,
+  };
+}
+
+export function computeNodeInputDigest(graph: CanvasGraph, node: CanvasNode): string {
+  const inputs = inspectNodeInputs(graph, node.id);
+  // Deliberately excludes node.position so dragging on canvas NEVER invalidates quotes or runs.
+  return stableDigest({
+    kind: node.kind,
+    config: node.config,
+    timeline: node.kind === "master" ? graph.timeline : undefined,
+    upstreamDigests: inputs.upstreamDigests,
+  });
+}
+
+function validateEnhanceRatio(
+  mode: EnhanceMode,
+  ratio: AspectRatio,
+  capabilities: GatewayCapabilities,
+  nodeId: string,
+): QuoteError | null {
+  if (mode === "none") return null;
+  if (!capabilities.enhance.enabled) {
+    return {
+      code: "ROUTE_UNAVAILABLE",
+      nodeId,
+      message: "当前集群未启用精修服务。",
+    };
+  }
+  if (!capabilities.enhance.verifiedRatios.includes(ratio)) {
+    return {
+      code: "UNVERIFIED_ENHANCE_RATIO",
+      nodeId,
+      message: `当前精修仅已验证 ${capabilities.enhance.verifiedRatios.join(" / ")} 画幅；${ratio} 画幅需待 SeedVR2 v2.1.0 补边裁剪实测通过后开放。`,
+    };
+  }
+  return null;
+}
+
+/**
+ * Pure server-equivalent quote engine. Evaluates exact final execution routes and
+ * integer weightedMs totals, surfacing route escalations (e.g. fast -> omni) explicitly.
+ */
+export function evaluateBatchQuote(params: {
+  graph: CanvasGraph;
+  nodeIds: string[];
+  tenantId: string;
+  capabilities?: GatewayCapabilities;
+  now?: number;
+  ttlMs?: number;
+}): { ok: true; quote: ServerQuote } | { ok: false; error: QuoteError } {
+  const capabilities = params.capabilities ?? DEFAULT_CAPABILITIES;
+  const now = params.now ?? Date.now();
+  const ttlMs = params.ttlMs ?? 10 * 60 * 1000;
+  const uniqueIds = [...new Set(params.nodeIds)];
+
+  if (uniqueIds.length === 0) {
+    return { ok: false, error: { code: "EMPTY_BATCH", message: "请至少选择一个可执行节点。" } };
+  }
+
+  const nodeMap = new Map(params.graph.nodes.map((n) => [n.id, n]));
+  const items: QuoteLineItem[] = [];
+
+  for (const nodeId of uniqueIds) {
+    const node = nodeMap.get(nodeId);
+    if (!node) {
+      return { ok: false, error: { code: "INVALID_NODE_OP", nodeId, message: `节点 ${nodeId} 不存在。` } };
+    }
+    const inputs = inspectNodeInputs(params.graph, node.id);
+    const inputDigest = computeNodeInputDigest(params.graph, node);
+
+    if (node.kind === "image") {
+      const cfg = node.config as ImageNodeConfig;
+      const hasRef = inputs.referenceCount > 0;
+      const resolvedRoute = hasRef ? "omni" : "fast";
+      if (!capabilities.routes[resolvedRoute]) {
+        return { ok: false, error: { code: "ROUTE_UNAVAILABLE", nodeId, message: `路由 ${resolvedRoute} 当前不可用。` } };
+      }
+      const wms = hasRef ? IMAGE_REF_WEIGHTED_MS : IMAGE_TEXT_WEIGHTED_MS;
+      items.push({
+        nodeId: node.id,
+        nodeAlias: node.alias,
+        nodeTitle: node.title,
+        op: "image",
+        requestedRoute: resolvedRoute,
+        resolvedRoute,
+        resolvedModel: "minimax-h3-image",
+        routeChanged: false,
+        routeChangeReason: hasRef ? "带参考图，走参考图重绘（0.10 支/张）" : undefined,
+        inputDigest,
+        baseWeightedMs: wms,
+        enhanceWeightedMs: 0,
+        totalWeightedMs: wms,
+        feeBreakdown: [
+          {
+            feeKind: "image",
+            label: hasRef ? `高清参考重绘 (${cfg.ratio})` : `高清文生图 (${cfg.ratio})`,
+            weightedMs: wms,
+          },
+        ],
+      });
+      continue;
+    }
+
+    if (node.kind === "video") {
+      const cfg = node.config as VideoNodeConfig;
+      const hasFl2va = inputs.hasFirstFrame || inputs.hasLastFrame;
+      const hasMediaControl = hasFl2va || inputs.hasSourceAudio;
+
+      // Hard guard from Codex audit: never allow reference_images + first/last frame together
+      if (inputs.referenceCount > 0 && hasFl2va) {
+        return {
+          ok: false,
+          error: {
+            code: "DISALLOWED_REF_PLUS_FL2VA",
+            nodeId: node.id,
+            message: `节点「${node.title}」同时接入了主体参考图与首尾帧。当前能力声明未开放二者混传，请拆除其中一种连线。`,
+          },
+        };
+      }
+
+      if (inputs.referenceCount > 0 && !capabilities.routes.ref) {
+        return {
+          ok: false,
+          error: {
+            code: "ROUTE_UNAVAILABLE",
+            nodeId: node.id,
+            message: `节点「${node.title}」需要多主体参考(ref)路由，但当前集群尚未启用 Ref2VA 权重。`,
+          },
+        };
+      }
+
+      const enhanceErr = validateEnhanceRatio(cfg.inlineEnhance, cfg.ratio, capabilities, node.id);
+      if (enhanceErr) return { ok: false, error: enhanceErr };
+
+      const requestedRoute = cfg.requestedTier;
+      let resolvedRoute: "fast" | "cinema" | "omni" = requestedRoute;
+      let routeChanged = false;
+      let routeChangeReason: string | undefined;
+
+      if (hasMediaControl && requestedRoute !== "omni") {
+        resolvedRoute = "omni";
+        routeChanged = true;
+        const triggers: string[] = [];
+        if (hasFl2va) triggers.push("首尾帧");
+        if (inputs.hasSourceAudio) triggers.push("锁定源音频");
+        routeChangeReason = `已接入${triggers.join("与")}，自动切换为 omni 全能通道（6.0×）`;
+      }
+
+      if (!capabilities.routes[resolvedRoute]) {
+        return { ok: false, error: { code: "ROUTE_UNAVAILABLE", nodeId, message: `路由 ${resolvedRoute} 当前不可用。` } };
+      }
+
+      const sec = Math.max(4, Math.min(30, Math.round(cfg.seconds)));
+      const rateKey = resolvedRoute === "omni" && cfg.resolution === "540p" ? "omni_544p" : resolvedRoute;
+      const baseWms = sec * (ROUTE_MS_PER_SEC[rateKey] ?? 1_000);
+      const enhWms = sec * (INLINE_ENHANCE_MS_PER_SEC[cfg.inlineEnhance] ?? 0);
+
+      const feeBreakdown: QuoteLineItem["feeBreakdown"] = [
+        {
+          feeKind: "video_base",
+          label: `${resolvedRoute} 视频 ${sec}s (${cfg.resolution} ${cfg.ratio})`,
+          weightedMs: baseWms,
+        },
+      ];
+      if (enhWms > 0) {
+        feeBreakdown.push({
+          feeKind: "enhance",
+          label: `内联 ${capabilities.enhance.modelName} (${cfg.inlineEnhance})`,
+          weightedMs: enhWms,
+        });
+      }
+
+      items.push({
+        nodeId: node.id,
+        nodeAlias: node.alias,
+        nodeTitle: node.title,
+        op: "video",
+        requestedRoute,
+        resolvedRoute,
+        resolvedModel: `minimax-h3-${resolvedRoute}`,
+        routeChanged,
+        routeChangeReason,
+        inputDigest,
+        baseWeightedMs: baseWms,
+        enhanceWeightedMs: enhWms,
+        totalWeightedMs: baseWms + enhWms,
+        feeBreakdown,
+      });
+      continue;
+    }
+
+    if (node.kind === "master") {
+      const cfg = node.config as MasterNodeConfig;
+      const clipSec = params.graph.timeline.clips.reduce(
+        (acc, c) => acc + Math.max(1, Math.round(c.trimEndSec - c.trimStartSec)),
+        0,
+      );
+      const enhWms =
+        cfg.enhanceMode === "none"
+          ? 0
+          : clipSec * (STANDALONE_ENHANCE_MS_PER_SEC[cfg.enhanceMode] ?? 0);
+      if (cfg.enhanceMode !== "none") {
+        const enhanceErr = validateEnhanceRatio(cfg.enhanceMode, "16:9", capabilities, node.id);
+        if (enhanceErr) return { ok: false, error: enhanceErr };
+      }
+      const feeBreakdown: QuoteLineItem["feeBreakdown"] = [
+        { feeKind: "merge", label: `多段合片 (${params.graph.timeline.clips.length} 段)`, weightedMs: 0 },
+      ];
+      if (enhWms > 0) {
+        feeBreakdown.push({
+          feeKind: "enhance",
+          label: `独立精修 ${capabilities.enhance.modelName} (${cfg.enhanceMode})`,
+          weightedMs: enhWms,
+        });
+      }
+      items.push({
+        nodeId: node.id,
+        nodeAlias: node.alias,
+        nodeTitle: node.title,
+        op: enhWms > 0 ? "enhance" : "merge",
+        requestedRoute: "master",
+        resolvedRoute: enhWms > 0 ? "master+enhance" : "master",
+        resolvedModel: enhWms > 0 ? capabilities.enhance.modelName : "ffmpeg-merge",
+        routeChanged: false,
+        inputDigest,
+        baseWeightedMs: 0,
+        enhanceWeightedMs: enhWms,
+        totalWeightedMs: enhWms,
+        feeBreakdown,
+      });
+      continue;
+    }
+
+    return {
+      ok: false,
+      error: {
+        code: "INVALID_NODE_OP",
+        nodeId: node.id,
+        message: `节点「${node.title}」(${node.kind}) 属于策划/素材节点，无需算力执行。`,
+      },
+    };
+  }
+
+  // Sum strictly in exact integers before formatting display units
+  const totalWeightedMs = items.reduce((sum, item) => sum + item.totalWeightedMs, 0);
+  const expiresAt = now + ttlMs;
+  const quoteId = "qt_" + stableDigest({ now, tenantId: params.tenantId, items: items.map((i) => i.inputDigest) });
+  const quoteToken =
+    "qtok_" +
+    stableDigest({
+      quoteId,
+      tenantId: params.tenantId,
+      projectId: params.graph.projectId,
+      contentRevision: params.graph.contentRevision,
+      priceVersion: capabilities.priceVersion,
+      totalWeightedMs,
+      expiresAt,
+      items: items.map((i) => ({
+        nodeId: i.nodeId,
+        inputDigest: i.inputDigest,
+        resolvedRoute: i.resolvedRoute,
+        totalWeightedMs: i.totalWeightedMs,
+      })),
+    });
+
+  return {
+    ok: true,
+    quote: {
+      quoteId,
+      tenantId: params.tenantId,
+      projectId: params.graph.projectId,
+      contentRevision: params.graph.contentRevision,
+      priceVersion: capabilities.priceVersion,
+      items,
+      totalWeightedMs,
+      displayUnits: formatUnits(totalWeightedMs, 2),
+      createdAt: now,
+      expiresAt,
+      quoteToken,
+    },
+  };
+}

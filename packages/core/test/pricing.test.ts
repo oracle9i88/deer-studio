@@ -1,0 +1,265 @@
+import { describe, expect, test } from "bun:test";
+import {
+  computeNodeInputDigest,
+  createDemoClayStoryboard,
+  evaluateBatchQuote,
+  formatUnits,
+  GRAPH_SCHEMA_VERSION,
+  UNIT_WEIGHTED_MS,
+  type CanvasGraph,
+} from "../src";
+
+function makeBlankGraph(nodes: CanvasGraph["nodes"], edges: CanvasGraph["edges"] = []): CanvasGraph {
+  return {
+    schemaVersion: GRAPH_SCHEMA_VERSION,
+    projectId: "deer_test",
+    title: "Test",
+    revision: 1,
+    contentRevision: 1,
+    layoutRevision: 1,
+    viewport: { x: 0, y: 0, zoom: 1 },
+    nodes,
+    edges,
+    timeline: { clips: [], audioTrack: null },
+    createdAt: 1000,
+    updatedAt: 1000,
+  };
+}
+
+describe("Integer weightedMs pricing and routing (Codex Round-1 & Round-2 invariants)", () => {
+  test("6 x 5s fast equals exact 30,000 weightedMs (1.00 支), undo 1 equals exact 25,000", () => {
+    const nodes: CanvasGraph["nodes"] = Array.from({ length: 6 }, (_, i) => ({
+      id: `v${i}`,
+      alias: `v${i}`,
+      kind: "video",
+      title: `Fast ${i}`,
+      position: { x: i * 100, y: 0 },
+      updatedAt: 1000,
+      config: {
+        prompt: "sunset",
+        requestedTier: "fast",
+        seconds: 5,
+        ratio: "16:9",
+        resolution: "1080p",
+        inlineEnhance: "none",
+        targetFps: 24,
+        autoAntiBlur: true,
+      },
+    }));
+    const graph = makeBlankGraph(nodes);
+
+    const q6 = evaluateBatchQuote({ graph, nodeIds: nodes.map((n) => n.id), tenantId: "tenant_alpha" });
+    expect(q6.ok).toBe(true);
+    if (!q6.ok) return;
+    expect(q6.quote.totalWeightedMs).toBe(30_000);
+    expect(q6.quote.totalWeightedMs).toBe(UNIT_WEIGHTED_MS);
+    expect(q6.quote.displayUnits).toBe("1.00");
+
+    // Removing 1 item must yield exact 25,000 weightedMs (never derived from rounded 0.17)
+    const q5 = evaluateBatchQuote({ graph, nodeIds: nodes.slice(0, 5).map((n) => n.id), tenantId: "tenant_alpha" });
+    expect(q5.ok).toBe(true);
+    if (!q5.ok) return;
+    expect(q5.quote.totalWeightedMs).toBe(25_000);
+    expect(formatUnits(q5.quote.totalWeightedMs, 2)).toBe("0.83");
+  });
+
+  test("Server routing resolves fast/cinema + firstFrame/sourceAudio to omni with explicit routeChangeReason", () => {
+    const g = makeBlankGraph(
+      [
+        {
+          id: "img1",
+          alias: "img1",
+          kind: "image",
+          title: "KF1",
+          position: { x: 0, y: 0 },
+          updatedAt: 1,
+          config: { prompt: "a", ratio: "16:9", size: "1K", isGrid: false },
+        },
+        {
+          id: "aud1",
+          alias: "aud1",
+          kind: "asset",
+          title: "BGM",
+          position: { x: 0, y: 100 },
+          updatedAt: 1,
+          config: { mediaKind: "audio", fileName: "bgm.mp3" },
+        },
+        {
+          id: "v_fast_fl",
+          alias: "v_fast_fl",
+          kind: "video",
+          title: "Fast+FL",
+          position: { x: 300, y: 0 },
+          updatedAt: 1,
+          config: {
+            prompt: "p",
+            requestedTier: "fast",
+            seconds: 5,
+            ratio: "16:9",
+            resolution: "1080p",
+            inlineEnhance: "none",
+            targetFps: 24,
+            autoAntiBlur: true,
+          },
+        },
+        {
+          id: "v_cinema_fl_4k",
+          alias: "v_cinema_fl_4k",
+          kind: "video",
+          title: "Cinema+FL+4K",
+          position: { x: 300, y: 200 },
+          updatedAt: 1,
+          config: {
+            prompt: "p",
+            requestedTier: "cinema",
+            seconds: 5,
+            ratio: "16:9",
+            resolution: "1080p",
+            inlineEnhance: "4k",
+            targetFps: 24,
+            autoAntiBlur: true,
+          },
+        },
+        {
+          id: "v_fast_audio",
+          alias: "v_fast_audio",
+          kind: "video",
+          title: "Fast+Audio",
+          position: { x: 300, y: 400 },
+          updatedAt: 1,
+          config: {
+            prompt: "p",
+            requestedTier: "fast",
+            seconds: 5,
+            ratio: "16:9",
+            resolution: "1080p",
+            inlineEnhance: "none",
+            targetFps: 24,
+            autoAntiBlur: true,
+          },
+        },
+      ],
+      [
+        { id: "e1", source: "img1", sourceHandle: "image", target: "v_fast_fl", targetHandle: "firstFrame" },
+        { id: "e2", source: "img1", sourceHandle: "image", target: "v_cinema_fl_4k", targetHandle: "firstFrame" },
+        { id: "e3", source: "aud1", sourceHandle: "audio", target: "v_fast_audio", targetHandle: "sourceAudio" },
+      ],
+    );
+
+    const res = evaluateBatchQuote({
+      graph: g,
+      nodeIds: ["v_fast_fl", "v_cinema_fl_4k", "v_fast_audio"],
+      tenantId: "tenant_alpha",
+    });
+    expect(res.ok).toBe(true);
+    if (!res.ok) return;
+
+    const [i1, i2, i3] = res.quote.items;
+    expect(i1!.resolvedRoute).toBe("omni");
+    expect(i1!.routeChanged).toBe(true);
+    expect(i1!.totalWeightedMs).toBe(30_000); // 1.00 支
+
+    expect(i2!.resolvedRoute).toBe("omni");
+    expect(i2!.baseWeightedMs).toBe(30_000);
+    expect(i2!.enhanceWeightedMs).toBe(7_500);
+    expect(i2!.totalWeightedMs).toBe(37_500); // 1.25 支 exact
+    expect(i2!.feeBreakdown.length).toBe(2);
+
+    expect(i3!.resolvedRoute).toBe("omni");
+    expect(i3!.totalWeightedMs).toBe(30_000);
+  });
+
+  test("Disallows combining reference images and firstFrame until ref capability is declared", () => {
+    const g = makeBlankGraph(
+      [
+        {
+          id: "img1",
+          alias: "img1",
+          kind: "image",
+          title: "Ref",
+          position: { x: 0, y: 0 },
+          updatedAt: 1,
+          config: { prompt: "a", ratio: "16:9", size: "1K", isGrid: false },
+        },
+        {
+          id: "v1",
+          alias: "v1",
+          kind: "video",
+          title: "Combo",
+          position: { x: 200, y: 0 },
+          updatedAt: 1,
+          config: {
+            prompt: "p",
+            requestedTier: "omni",
+            seconds: 5,
+            ratio: "16:9",
+            resolution: "1080p",
+            inlineEnhance: "none",
+            targetFps: 24,
+            autoAntiBlur: true,
+          },
+        },
+      ],
+      [
+        { id: "e1", source: "img1", sourceHandle: "image", target: "v1", targetHandle: "firstFrame" },
+        { id: "e2", source: "img1", sourceHandle: "image", target: "v1", targetHandle: "reference" },
+      ],
+    );
+
+    const res = evaluateBatchQuote({ graph: g, nodeIds: ["v1"], tenantId: "tenant_alpha" });
+    expect(res.ok).toBe(false);
+    if (!res.ok) expect(res.error.code).toBe("DISALLOWED_REF_PLUS_FL2VA");
+  });
+
+  test("Blocks unverified vertical 9:16 SeedVR2 enhance until v2.1.0 is verified", () => {
+    const g = makeBlankGraph([
+      {
+        id: "v_vert",
+        alias: "v_vert",
+        kind: "video",
+        title: "Vertical",
+        position: { x: 0, y: 0 },
+        updatedAt: 1,
+        config: {
+          prompt: "p",
+          requestedTier: "fast",
+          seconds: 5,
+          ratio: "9:16",
+          resolution: "1080p",
+          inlineEnhance: "2k",
+          targetFps: 24,
+          autoAntiBlur: true,
+        },
+      },
+    ]);
+    const res = evaluateBatchQuote({ graph: g, nodeIds: ["v_vert"], tenantId: "tenant_alpha" });
+    expect(res.ok).toBe(false);
+    if (!res.ok) expect(res.error.code).toBe("UNVERIFIED_ENHANCE_RATIO");
+  });
+
+  test("Demo 4-frame storyboard exact quote matches 3.45 支 (103,500 wms) when inline enhance is off", () => {
+    const demo = createDemoClayStoryboard(1000);
+    // Turn off inline enhance on n_vid2 to verify exact 0.05 + 0.40 + 3.00 = 3.45 支
+    const v2 = demo.nodes.find((n) => n.id === "n_vid2")!;
+    (v2.config as { inlineEnhance: string }).inlineEnhance = "none";
+
+    const res = evaluateBatchQuote({
+      graph: demo,
+      nodeIds: ["n_grid", "n_kf1", "n_kf2", "n_kf3", "n_kf4", "n_vid1", "n_vid2", "n_vid3"],
+      tenantId: "tenant_alpha",
+    });
+    expect(res.ok).toBe(true);
+    if (!res.ok) return;
+    expect(res.quote.totalWeightedMs).toBe(103_500);
+    expect(res.quote.displayUnits).toBe("3.45");
+  });
+
+  test("Moving node x/y coordinates never changes inputDigest", () => {
+    const demo = createDemoClayStoryboard(1000);
+    const v1 = demo.nodes.find((n) => n.id === "n_vid1")!;
+    const d1 = computeNodeInputDigest(demo, v1);
+    v1.position = { x: 9999, y: -420 };
+    const d2 = computeNodeInputDigest(demo, v1);
+    expect(d1).toBe(d2);
+  });
+});
