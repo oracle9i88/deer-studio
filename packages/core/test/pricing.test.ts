@@ -321,21 +321,94 @@ describe("Integer weightedMs pricing and routing (Codex Round-1 & Round-2 invari
     expect(qNoEnh.ok).toBe(false);
     if (!qNoEnh.ok) expect(qNoEnh.error.code).toBe("MISSING_ENHANCED_ARTIFACT");
 
-    // 4. Standalone enhance-only retry on existing orig artifact quotes EXACT 7,500 wms (0.25 支), base = 0
+    // 4. Codex P0-3: Standalone enhance-only MUST reject missing source artifact metadata!
     const gEnh = createDemoClayStoryboard(1000);
-    const qEnh = evaluateBatchQuote({
+    const qMissingMeta = evaluateBatchQuote({
       graph: gEnh,
       nodeIds: ["n_vid2"],
       tenantId: "tenant_alpha",
       enhanceSpecs: { n_vid2: { sourceArtifactId: "art_orig_existing_123", enhanceMode: "4k" } },
     });
-    expect(qEnh.ok).toBe(true);
-    if (qEnh.ok) {
-      expect(qEnh.quote.totalWeightedMs).toBe(7_500);
-      expect(qEnh.quote.displayUnits).toBe("0.25");
-      expect(qEnh.quote.items[0]!.op).toBe("enhance");
-      expect(qEnh.quote.items[0]!.baseWeightedMs).toBe(0);
-      expect(qEnh.quote.items[0]!.sourceArtifactId).toBe("art_orig_existing_123");
+    expect(qMissingMeta.ok).toBe(false);
+    if (!qMissingMeta.ok) expect(qMissingMeta.error.code).toBe("MISSING_SOURCE_METADATA");
+
+    // 5. Same 5s 16:9 original artifact ALWAYS bills 7,500 wms (0.25 支) even after editing draft to 8s, 4s, or 9:16!
+    const meta5s16x9 = {
+      art_orig_existing_123: {
+        artifactId: "art_orig_existing_123",
+        mediaKind: "video" as const,
+        variant: "orig" as const,
+        durationSec: 5,
+        aspectRatio: "16:9" as const,
+      },
+    };
+    const v2 = gEnh.nodes.find((n) => n.id === "n_vid2")!;
+    for (const [draftSec, draftRatio] of [
+      [5, "16:9"],
+      [8, "16:9"],
+      [4, "16:9"],
+      [8, "9:16"],
+    ] as const) {
+      (v2.config as { seconds: number; ratio: string }).seconds = draftSec;
+      (v2.config as { seconds: number; ratio: string }).ratio = draftRatio;
+      const qLocked = evaluateBatchQuote({
+        graph: gEnh,
+        nodeIds: ["n_vid2"],
+        tenantId: "tenant_alpha",
+        enhanceSpecs: { n_vid2: { sourceArtifactId: "art_orig_existing_123", enhanceMode: "4k" } },
+        artifactMetadata: meta5s16x9,
+      });
+      expect(qLocked.ok).toBe(true);
+      if (qLocked.ok) {
+        expect(qLocked.quote.totalWeightedMs).toBe(7_500);
+        expect(qLocked.quote.displayUnits).toBe("0.25");
+        expect(qLocked.quote.items[0]!.op).toBe("enhance");
+        expect(qLocked.quote.items[0]!.baseWeightedMs).toBe(0);
+        expect(qLocked.quote.items[0]!.durationSec).toBe(5);
+        expect(qLocked.quote.items[0]!.aspectRatio).toBe("16:9");
+      }
+    }
+
+    // 6. Real vertical 9:16 original artifact MUST still be rejected even if draft ratio is changed to 16:9!
+    (v2.config as { ratio: string }).ratio = "16:9";
+    const qRealPortrait = evaluateBatchQuote({
+      graph: gEnh,
+      nodeIds: ["n_vid2"],
+      tenantId: "tenant_alpha",
+      enhanceSpecs: { n_vid2: { sourceArtifactId: "art_orig_portrait", enhanceMode: "4k" } },
+      artifactMetadata: {
+        art_orig_portrait: {
+          artifactId: "art_orig_portrait",
+          mediaKind: "video",
+          variant: "orig",
+          durationSec: 5,
+          aspectRatio: "9:16",
+        },
+      },
+    });
+    expect(qRealPortrait.ok).toBe(false);
+    if (!qRealPortrait.ok) expect(qRealPortrait.error.code).toBe("UNVERIFIED_ENHANCE_RATIO");
+
+    // 7. Selecting a genuinely newly generated 8s 16:9 artifact quotes exact 12,000 wms (0.40 支)!
+    const qReal8s = evaluateBatchQuote({
+      graph: gEnh,
+      nodeIds: ["n_vid2"],
+      tenantId: "tenant_alpha",
+      enhanceSpecs: { n_vid2: { sourceArtifactId: "art_orig_8s_real", enhanceMode: "4k" } },
+      artifactMetadata: {
+        art_orig_8s_real: {
+          artifactId: "art_orig_8s_real",
+          mediaKind: "video",
+          variant: "orig",
+          durationSec: 8,
+          aspectRatio: "16:9",
+        },
+      },
+    });
+    expect(qReal8s.ok).toBe(true);
+    if (qReal8s.ok) {
+      expect(qReal8s.quote.totalWeightedMs).toBe(12_000);
+      expect(qReal8s.quote.displayUnits).toBe("0.40");
     }
   });
 });

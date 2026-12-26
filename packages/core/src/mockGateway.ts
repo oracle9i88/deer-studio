@@ -5,10 +5,12 @@ import {
   formatUnits,
   UNIT_WEIGHTED_MS,
   type QuoteError,
+  type ResolvedArtifactMetadata,
   type ServerQuote,
   type StandaloneEnhanceSpec,
 } from "./pricing";
 import type {
+  AspectRatio,
   CanvasGraph,
   FeeReservation,
   GatewayCapabilities,
@@ -25,6 +27,7 @@ export interface ApprovalRecord {
   priceVersion: string;
   quoteId: string;
   quoteToken: string;
+  quoteCreatedAt: number;
   totalWeightedMs: number;
   maxWeightedMs: number;
   itemDigests: Record<string, string>; // nodeId -> inputDigest
@@ -72,7 +75,11 @@ export interface AcceptedBatch {
     status: RunStatus;
     resolvedRoute: string;
     resolvedModel: string;
+    inputDigest?: string;
     sourceArtifactId?: string;
+    durationSec?: number;
+    aspectRatio?: AspectRatio;
+    mergeJobId?: string;
     reservations: FeeReservation[];
     artifactIds: { orig?: string; enhanced?: string };
     previewUrls?: { orig?: string; enhanced?: string };
@@ -83,6 +90,7 @@ export interface AcceptedBatch {
 
 export interface SerializedGatewaySnapshot {
   version: 1;
+  instanceId?: string;
   tenants: TenantAccountState[];
   quotes: ServerQuote[];
   approvals: ApprovalRecord[];
@@ -91,7 +99,17 @@ export interface SerializedGatewaySnapshot {
   intentIndex: Array<{ key: string; batchId: string; requestDigest: string }>;
   ledger: LedgerEntry[];
   terminalReservationOutcome: Array<{ reservationId: string; outcome: "settled" | "released" }>;
-  artifactOwners: Array<{ artifactId: string; tenantId: string; mediaKind: string; label: string; url: string }>;
+  artifactOwners: Array<{
+    artifactId: string;
+    tenantId: string;
+    mediaKind: "image" | "video" | "audio";
+    variant?: "orig" | "enhanced";
+    durationSec?: number;
+    aspectRatio?: AspectRatio;
+    sourceNodeId?: string;
+    label: string;
+    url: string;
+  }>;
 }
 
 export type ChaosMode =
@@ -115,6 +133,8 @@ export interface SubmitBatchError {
     | "INSUFFICIENT_QUOTA"
     | "IDEMPOTENCY_CONFLICT"
     | "EXECUTION_INTENT_MISMATCH"
+    | "OVERLAPPING_INFLIGHT_JOB"
+    | "QUOTE_SUPERSEDED_BY_NEWER_EXECUTION"
     | "SOURCE_ARTIFACT_UNAVAILABLE"
     | "RECEIPT_DROPPED_SIMULATED";
   message: string;
@@ -149,7 +169,35 @@ export class MockStudioGateway {
   private ledger: LedgerEntry[] = [];
   /** Enforces Codex Round-2 exclusive terminal invariant: at most one settled/released per reservationId. */
   private terminalReservationOutcome = new Map<string, "settled" | "released">();
-  private artifactOwners = new Map<string, { tenantId: string; mediaKind: string; label: string; url: string }>();
+  public instanceId: string = this.nextUid("idb_demo");
+  private artifactOwners = new Map<
+    string,
+    {
+      tenantId: string;
+      mediaKind: "image" | "video" | "audio";
+      variant?: "orig" | "enhanced";
+      durationSec?: number;
+      aspectRatio?: AspectRatio;
+      sourceNodeId?: string;
+      label: string;
+      url: string;
+    }
+  >();
+
+  private getArtifactMetadataMap(tenantId: string): Record<string, ResolvedArtifactMetadata> {
+    const out: Record<string, ResolvedArtifactMetadata> = {};
+    for (const [artifactId, owner] of this.artifactOwners.entries()) {
+      if (owner.tenantId !== tenantId) continue;
+      out[artifactId] = {
+        artifactId,
+        mediaKind: owner.mediaKind,
+        variant: owner.variant ?? (artifactId.includes("_enh_") ? "enhanced" : "orig"),
+        durationSec: owner.durationSec,
+        aspectRatio: owner.aspectRatio,
+      };
+    }
+    return out;
+  }
 
   private nextUid(prefix: string): string {
     const raw =
@@ -162,6 +210,7 @@ export class MockStudioGateway {
   exportSnapshot(): SerializedGatewaySnapshot {
     return {
       version: 1,
+      instanceId: this.instanceId,
       tenants: [...this.tenants.values()].map((t) => ({ ...t })),
       quotes: [...this.quotes.values()].map((q) => structuredClone(q)),
       approvals: [...this.approvals.values()].map((a) => structuredClone(a)),
@@ -178,6 +227,7 @@ export class MockStudioGateway {
 
   importSnapshot(snap: SerializedGatewaySnapshot): void {
     if (!snap || snap.version !== 1) return;
+    if (snap.instanceId) this.instanceId = snap.instanceId;
     this.tenants = new Map(snap.tenants.map((t) => [t.tenantId, { ...t }]));
     this.quotes = new Map(snap.quotes.map((q) => [q.quoteId, structuredClone(q)]));
     this.approvals = new Map(snap.approvals.map((a) => [a.approvalId, structuredClone(a)]));
@@ -195,7 +245,16 @@ export class MockStudioGateway {
     this.artifactOwners = new Map(
       snap.artifactOwners.map((r) => [
         r.artifactId,
-        { tenantId: r.tenantId, mediaKind: r.mediaKind, label: r.label, url: r.url },
+        {
+          tenantId: r.tenantId,
+          mediaKind: r.mediaKind === "image" || r.mediaKind === "audio" ? r.mediaKind : "video",
+          variant: r.variant,
+          durationSec: r.durationSec,
+          aspectRatio: r.aspectRatio,
+          sourceNodeId: r.sourceNodeId,
+          label: r.label,
+          url: r.url,
+        },
       ]),
     );
   }
@@ -259,6 +318,7 @@ export class MockStudioGateway {
   }): { ok: true; quote: ServerQuote } | { ok: false; error: QuoteError } {
     const res = evaluateBatchQuote({
       ...params,
+      artifactMetadata: this.getArtifactMetadataMap(params.tenantId),
       capabilities: this.capabilities,
     });
     if (res.ok) {
@@ -314,6 +374,7 @@ export class MockStudioGateway {
       priceVersion: quote.priceVersion,
       quoteId: quote.quoteId,
       quoteToken: quote.quoteToken,
+      quoteCreatedAt: quote.createdAt,
       totalWeightedMs: quote.totalWeightedMs,
       maxWeightedMs: quote.totalWeightedMs,
       itemDigests,
@@ -347,10 +408,12 @@ export class MockStudioGateway {
     const now = params.now ?? Date.now();
     const opKey = `${params.tenantId}::batch::${params.idempotencyKey}`;
 
+    const artifactMetadata = this.getArtifactMetadataMap(params.tenantId);
     const requestDigest = computeBatchRequestDigest({
       graph: params.graph,
       nodeIds: params.nodeIds,
       enhanceSpecs: params.enhanceSpecs,
+      artifactMetadata,
     });
 
     // 1. Idempotency check FIRST (depends ONLY on frozen inputs — NEVER on current price table!)
@@ -486,6 +549,7 @@ export class MockStudioGateway {
       nodeIds: params.nodeIds,
       tenantId: params.tenantId,
       enhanceSpecs: params.enhanceSpecs,
+      artifactMetadata,
       capabilities: this.capabilities,
       now,
     });
@@ -494,6 +558,44 @@ export class MockStudioGateway {
         ok: false,
         error: { status: 400, code: "APPROVAL_INPUT_CHANGED", message: freshQuoteRes.error.message },
       };
+    }
+
+    // Codex P0-2: Server-side overlapping in-flight & post-quote superseded execution guard!
+    for (const item of freshQuoteRes.quote.items) {
+      for (const existingBatch of this.batches.values()) {
+        if (existingBatch.tenantId !== params.tenantId || existingBatch.projectId !== params.graph.projectId) {
+          continue;
+        }
+        for (const existingJob of existingBatch.jobs) {
+          if (existingJob.nodeId !== item.nodeId) continue;
+          if (existingJob.status === "queued" || existingJob.status === "running") {
+            return {
+              ok: false,
+              error: {
+                status: 409,
+                code: "OVERLAPPING_INFLIGHT_JOB",
+                existingBatchId: existingBatch.batchId,
+                message: `镜头「${item.nodeTitle}」已有在途任务 (${existingJob.jobId})，旧报价已失效，请先核对原单状态。`,
+              },
+            };
+          }
+          if (
+            existingBatch.createdAt >= approval.quoteCreatedAt &&
+            existingJob.op === item.op &&
+            existingJob.inputDigest === item.inputDigest
+          ) {
+            return {
+              ok: false,
+              error: {
+                status: 409,
+                code: "QUOTE_SUPERSEDED_BY_NEWER_EXECUTION",
+                existingBatchId: existingBatch.batchId,
+                message: `该报价生成后，镜头「${item.nodeTitle}」已被其他标签页执行过；旧报价自动失效，如需重做请重新询价确认。`,
+              },
+            };
+          }
+        }
+      }
     }
 
     // Verify standalone enhance sourceArtifactId ownership before reserving quota
@@ -619,7 +721,10 @@ export class MockStudioGateway {
         status: "queued",
         resolvedRoute: item.resolvedRoute,
         resolvedModel: item.resolvedModel,
+        inputDigest: item.inputDigest,
         sourceArtifactId: item.sourceArtifactId,
+        durationSec: item.durationSec,
+        aspectRatio: item.aspectRatio,
         reservations,
         artifactIds: item.sourceArtifactId ? { orig: item.sourceArtifactId } : {},
       });
@@ -770,6 +875,10 @@ export class MockStudioGateway {
         this.artifactOwners.set(enhId, {
           tenantId: batch.tenantId,
           mediaKind: "video",
+          variant: "enhanced",
+          durationSec: origOwner?.durationSec ?? job.durationSec,
+          aspectRatio: origOwner?.aspectRatio ?? job.aspectRatio,
+          sourceNodeId: job.nodeId,
           label: `${job.nodeAlias} SeedVR2-7B-Sharp 独立精修`,
           url: "/samples/ab_enhanced_7b.jpg",
         });
@@ -787,6 +896,10 @@ export class MockStudioGateway {
       this.artifactOwners.set(origId, {
         tenantId: batch.tenantId,
         mediaKind: job.op === "image" ? "image" : "video",
+        variant: "orig",
+        durationSec: job.durationSec,
+        aspectRatio: job.aspectRatio,
+        sourceNodeId: job.nodeId,
         label: `${job.nodeAlias} 原片`,
         url: job.op === "video" ? "/samples/ab_orig_draft.jpg" : sampleUrl,
       });
@@ -816,6 +929,10 @@ export class MockStudioGateway {
         this.artifactOwners.set(enhId, {
           tenantId: batch.tenantId,
           mediaKind: "video",
+          variant: "enhanced",
+          durationSec: job.durationSec,
+          aspectRatio: job.aspectRatio,
+          sourceNodeId: job.nodeId,
           label: `${job.nodeAlias} SeedVR2-7B-Sharp 精修`,
           url: "/samples/ab_enhanced_7b.jpg",
         });

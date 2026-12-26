@@ -1,3 +1,4 @@
+import { Database } from "bun:sqlite";
 import { describe, expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -11,7 +12,7 @@ import {
   type VideoNodeConfig,
 } from "@deer-studio/core";
 import { createBffApp, OFFLINE_DEMO_TOKENS } from "../src/server";
-import { SqliteBffStore } from "../src/sqliteLedger";
+import { CURRENT_SCHEMA_VERSION, SqliteBffStore } from "../src/sqliteLedger";
 
 const ALPHA_AUTH = {
   Authorization: "Bearer sk-deer-alpha-demo",
@@ -765,5 +766,518 @@ describe("Deer Studio M1b Offline Whitelist BFF + SQLite WAL Ledger", () => {
     expect(advInProd.body.code).toBe("ROUTE_NOT_WHITELISTED");
 
     store.close();
+  });
+
+  test("Codex Round-4 P0-2 & P0-3: blocks pre-opened cross-tab overlapping quotes (in-flight AND just-completed) and prices standalone enhance strictly from immutable artifact duration/ratio", async () => {
+    const store = new SqliteBffStore(":memory:");
+    const app = createBffApp(store);
+    const graph = createDemoClayStoryboard(1_700_000_000_000, "r4");
+    const videoNodes = graph.nodes.filter((n) => n.kind === "video");
+    const videoIds = videoNodes.map((n) => n.id);
+    const firstVid = videoNodes[0]!;
+    const enhVid = videoNodes.find((n) => (n.config as VideoNodeConfig).inlineEnhance === "4k")!;
+
+    // --- P0-2: Tab A opens 3-clip quote & Tab B simultaneously pre-opens overlapping 1-clip quote ---
+    const qTabA = await jsonReq<{ ok: true; quote: ServerQuote }>(app, "/api/quote", {
+      method: "POST",
+      headers: ALPHA_AUTH,
+      body: JSON.stringify({ graph, nodeIds: videoIds }),
+    });
+    const qTabB = await jsonReq<{ ok: true; quote: ServerQuote }>(app, "/api/quote", {
+      method: "POST",
+      headers: ALPHA_AUTH,
+      body: JSON.stringify({ graph, nodeIds: [firstVid.id] }),
+    });
+    const aprA = await jsonReq(app, "/api/approvals", {
+      method: "POST",
+      headers: ALPHA_AUTH,
+      body: JSON.stringify({ quoteId: qTabA.body.quote.quoteId, executionIntentId: "intent_tabA_3clips" }),
+    });
+    const aprB = await jsonReq(app, "/api/approvals", {
+      method: "POST",
+      headers: ALPHA_AUTH,
+      body: JSON.stringify({ quoteId: qTabB.body.quote.quoteId, executionIntentId: "intent_tabB_1clip" }),
+    });
+
+    // Tab A submits & drops receipt (now 1 batch, 3 running jobs, balance 496.75 支)
+    const subA = await jsonReq(app, "/api/batches", {
+      method: "POST",
+      headers: ALPHA_AUTH,
+      body: JSON.stringify({
+        graph,
+        approvalId: aprA.body.approval.approvalId,
+        quoteToken: qTabA.body.quote.quoteToken,
+        idempotencyKey: "idem_tabA_3clips",
+        executionIntentId: "intent_tabA_3clips",
+        nodeIds: videoIds,
+        chaosMode: "drop_receipt_after_accept",
+      }),
+    });
+    expect(subA.status).toBe(503);
+
+    // Tab B tries to submit its PRE-OPENED overlapping quote WHILE Tab A's job is still running -> REJECTED 409!
+    const subBWhileRunning = await jsonReq(app, "/api/batches", {
+      method: "POST",
+      headers: ALPHA_AUTH,
+      body: JSON.stringify({
+        graph,
+        approvalId: aprB.body.approval.approvalId,
+        quoteToken: qTabB.body.quote.quoteToken,
+        idempotencyKey: "idem_tabB_1clip_while_running",
+        executionIntentId: "intent_tabB_1clip",
+        nodeIds: [firstVid.id],
+      }),
+    });
+    expect(subBWhileRunning.status).toBe(409);
+    expect(subBWhileRunning.body.error.code).toBe("OVERLAPPING_INFLIGHT_JOB");
+
+    // Resolve & complete Tab A (use enhance_fail_keep_orig so we immediately chain into P0-3!)
+    const resolvedA = await jsonReq<{ ok: true; found: true; batch: AcceptedBatch }>(app, "/api/jobs/resolve", {
+      method: "POST",
+      headers: ALPHA_AUTH,
+      body: JSON.stringify({ op: "batch", idempotencyKey: "idem_tabA_3clips" }),
+    });
+    const advA = await jsonReq<{ ok: true; batch: AcceptedBatch }>(
+      app,
+      `/api/batches/${resolvedA.body.batch.batchId}/advance`,
+      { method: "POST", headers: ALPHA_AUTH, body: JSON.stringify({ chaosModeOverride: "enhance_fail_keep_orig" }) },
+    );
+    expect(advA.status).toBe(200);
+
+    // EVEN AFTER Tab A finished, Tab B's pre-opened quote (`quoteCreatedAt <= batchA.createdAt`) MUST STILL BE REJECTED 409!
+    const subBAfterFinish = await jsonReq(app, "/api/batches", {
+      method: "POST",
+      headers: ALPHA_AUTH,
+      body: JSON.stringify({
+        graph,
+        approvalId: aprB.body.approval.approvalId,
+        quoteToken: qTabB.body.quote.quoteToken,
+        idempotencyKey: "idem_tabB_1clip_after_finish",
+        executionIntentId: "intent_tabB_1clip",
+        nodeIds: [firstVid.id],
+      }),
+    });
+    expect(subBAfterFinish.status).toBe(409);
+    expect(subBAfterFinish.body.error.code).toBe("QUOTE_SUPERSEDED_BY_NEWER_EXECUTION");
+
+    // Verify exact SQLite state: ONLY 1 batch, 3 jobs, balance = 497.00 支 (3.00 settled, 0.25 enhance released)!
+    const usageMid = await jsonReq(app, "/api/usage", { headers: ALPHA_AUTH });
+    expect(usageMid.body.usage.settledWeightedMs).toBe(90_000);
+    expect(usageMid.body.usage.availableUnitsDisplay).toBe("497.00");
+
+    // --- P0-3: Edit vid2 draft from 5s -> 8s WITHOUT regenerating -> standalone enhance on SAME 5s orig MUST bill 7,500 wms (0.25 支), NOT 12,000 wms (0.40 支)! ---
+    const orig5sId = advA.body.batch.jobs.find((j) => j.nodeId === enhVid.id)!.artifactIds.orig!;
+    const edited8sGraph = structuredClone(graph);
+    const editedV2 = edited8sGraph.nodes.find((n) => n.id === enhVid.id)!;
+    (editedV2.config as VideoNodeConfig).seconds = 8;
+    edited8sGraph.contentRevision += 1;
+
+    const specs5s = { [enhVid.id]: { sourceArtifactId: orig5sId, enhanceMode: "4k" as const } };
+    const qEnhAfter8sEdit = await jsonReq<{ ok: true; quote: ServerQuote }>(app, "/api/quote", {
+      method: "POST",
+      headers: ALPHA_AUTH,
+      body: JSON.stringify({ graph: edited8sGraph, nodeIds: [enhVid.id], enhanceSpecs: specs5s }),
+    });
+    expect(qEnhAfter8sEdit.status).toBe(200);
+    expect(qEnhAfter8sEdit.body.quote.totalWeightedMs).toBe(7_500);
+    expect(qEnhAfter8sEdit.body.quote.displayUnits).toBe("0.25");
+
+    const aprEnh = await jsonReq(app, "/api/approvals", {
+      method: "POST",
+      headers: ALPHA_AUTH,
+      body: JSON.stringify({ quoteId: qEnhAfter8sEdit.body.quote.quoteId, executionIntentId: "intent_enh_5s_locked" }),
+    });
+    const subEnh = await jsonReq<{ ok: true; batch: AcceptedBatch }>(app, "/api/batches", {
+      method: "POST",
+      headers: ALPHA_AUTH,
+      body: JSON.stringify({
+        graph: edited8sGraph,
+        approvalId: aprEnh.body.approval.approvalId,
+        quoteToken: qEnhAfter8sEdit.body.quote.quoteToken,
+        idempotencyKey: "idem_enh_5s_locked",
+        executionIntentId: "intent_enh_5s_locked",
+        nodeIds: [enhVid.id],
+        enhanceSpecs: specs5s,
+      }),
+    });
+    expect(subEnh.status).toBe(201);
+    const advEnh = await jsonReq<{ ok: true; batch: AcceptedBatch }>(
+      app,
+      `/api/batches/${subEnh.body.batch.batchId}/advance`,
+      { method: "POST", headers: ALPHA_AUTH, body: "{}" },
+    );
+    expect(advEnh.body.batch.jobs[0]!.artifactIds.orig).toBe(orig5sId);
+
+    // Final settlement MUST be 90,000 + 7,500 = 97,500 wms (balance 496.75 支), NEVER 102,000 wms!
+    const usageAfterLockedEnh = await jsonReq(app, "/api/usage", { headers: ALPHA_AUTH });
+    expect(usageAfterLockedEnh.body.usage.settledWeightedMs).toBe(97_500);
+    expect(usageAfterLockedEnh.body.usage.availableUnitsDisplay).toBe("496.75");
+
+    // Now ACTUALLY regenerate an 8s original (without inline enhance) and enhance THAT new 8s artifact -> MUST bill exact 12,000 wms (0.40 支)!
+    (editedV2.config as VideoNodeConfig).inlineEnhance = "none";
+    edited8sGraph.contentRevision += 1;
+    const qNew8s = await jsonReq<{ ok: true; quote: ServerQuote }>(app, "/api/quote", {
+      method: "POST",
+      headers: ALPHA_AUTH,
+      body: JSON.stringify({ graph: edited8sGraph, nodeIds: [enhVid.id] }),
+    });
+    const aprNew8s = await jsonReq(app, "/api/approvals", {
+      method: "POST",
+      headers: ALPHA_AUTH,
+      body: JSON.stringify({ quoteId: qNew8s.body.quote.quoteId, executionIntentId: "intent_regen_8s" }),
+    });
+    const subNew8s = await jsonReq<{ ok: true; batch: AcceptedBatch }>(app, "/api/batches", {
+      method: "POST",
+      headers: ALPHA_AUTH,
+      body: JSON.stringify({
+        graph: edited8sGraph,
+        approvalId: aprNew8s.body.approval.approvalId,
+        quoteToken: qNew8s.body.quote.quoteToken,
+        idempotencyKey: "idem_regen_8s",
+        executionIntentId: "intent_regen_8s",
+        nodeIds: [enhVid.id],
+      }),
+    });
+    const advNew8s = await jsonReq<{ ok: true; batch: AcceptedBatch }>(
+      app,
+      `/api/batches/${subNew8s.body.batch.batchId}/advance`,
+      { method: "POST", headers: ALPHA_AUTH, body: "{}" },
+    );
+    const orig8sId = advNew8s.body.batch.jobs[0]!.artifactIds.orig!;
+    expect(orig8sId).not.toBe(orig5sId);
+
+    const qEnh8sReal = await jsonReq<{ ok: true; quote: ServerQuote }>(app, "/api/quote", {
+      method: "POST",
+      headers: ALPHA_AUTH,
+      body: JSON.stringify({
+        graph: edited8sGraph,
+        nodeIds: [enhVid.id],
+        enhanceSpecs: { [enhVid.id]: { sourceArtifactId: orig8sId, enhanceMode: "4k" } },
+      }),
+    });
+    expect(qEnh8sReal.status).toBe(200);
+    expect(qEnh8sReal.body.quote.totalWeightedMs).toBe(12_000);
+    expect(qEnh8sReal.body.quote.displayUnits).toBe("0.40");
+
+    store.close();
+  });
+
+  test("Codex Round-4 P1-1 & P1-2: upgrades legacy e9dce48 SQLite DB preserving in-flight 30,000 wms order & unifies master batch approval into persisted merge_jobs", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "deer-bff-upgrade-"));
+    const dbPath = join(dir, "legacy_e9dce48.sqlite");
+    const now = 1_700_000_000_000;
+
+    try {
+      // 1. Construct an AUTHENTIC legacy e9dce48 SQLite DB with 1 pending 30,000 wms batch & 1 legacy merge_jobs row!
+      const legacyDb = new Database(dbPath, { create: true });
+      legacyDb.exec(`
+        PRAGMA journal_mode = WAL;
+        PRAGMA foreign_keys = ON;
+        CREATE TABLE tenants (
+          tenant_id TEXT PRIMARY KEY,
+          label TEXT NOT NULL,
+          quota_weighted_ms INTEGER NOT NULL,
+          reserved_weighted_ms INTEGER NOT NULL DEFAULT 0,
+          settled_weighted_ms INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE TABLE quotes (
+          quote_id TEXT PRIMARY KEY,
+          quote_token TEXT NOT NULL UNIQUE,
+          tenant_id TEXT NOT NULL REFERENCES tenants(tenant_id),
+          project_id TEXT NOT NULL,
+          content_revision INTEGER NOT NULL,
+          price_version TEXT NOT NULL,
+          total_weighted_ms INTEGER NOT NULL,
+          expires_at INTEGER NOT NULL,
+          payload_json TEXT NOT NULL,
+          created_at INTEGER NOT NULL
+        );
+        CREATE TABLE approvals (
+          approval_id TEXT PRIMARY KEY,
+          execution_intent_id TEXT NOT NULL,
+          tenant_id TEXT NOT NULL REFERENCES tenants(tenant_id),
+          project_id TEXT NOT NULL,
+          content_revision INTEGER NOT NULL,
+          price_version TEXT NOT NULL,
+          quote_id TEXT NOT NULL REFERENCES quotes(quote_id),
+          quote_token TEXT NOT NULL,
+          total_weighted_ms INTEGER NOT NULL,
+          max_weighted_ms INTEGER NOT NULL,
+          item_digests_json TEXT NOT NULL,
+          item_routes_json TEXT NOT NULL,
+          expires_at INTEGER NOT NULL,
+          consumed INTEGER NOT NULL DEFAULT 0,
+          created_at INTEGER NOT NULL
+        );
+        CREATE TABLE batches (
+          batch_id TEXT PRIMARY KEY,
+          approval_id TEXT NOT NULL REFERENCES approvals(approval_id),
+          execution_intent_id TEXT NOT NULL,
+          tenant_id TEXT NOT NULL REFERENCES tenants(tenant_id),
+          project_id TEXT NOT NULL,
+          idempotency_key TEXT NOT NULL,
+          request_digest TEXT NOT NULL,
+          price_version TEXT NOT NULL,
+          chaos_mode TEXT NOT NULL DEFAULT 'normal',
+          created_at INTEGER NOT NULL
+        );
+        CREATE TABLE jobs (
+          job_id TEXT PRIMARY KEY,
+          batch_id TEXT NOT NULL REFERENCES batches(batch_id),
+          tenant_id TEXT NOT NULL REFERENCES tenants(tenant_id),
+          node_id TEXT NOT NULL,
+          node_alias TEXT NOT NULL,
+          op TEXT NOT NULL,
+          resolved_route TEXT NOT NULL,
+          resolved_model TEXT NOT NULL,
+          upstream_id TEXT NOT NULL,
+          status TEXT NOT NULL,
+          reservations_json TEXT NOT NULL,
+          artifact_ids_json TEXT NOT NULL DEFAULT '{}',
+          preview_urls_json TEXT,
+          error_text TEXT,
+          created_at INTEGER NOT NULL,
+          updated_at INTEGER NOT NULL
+        );
+        CREATE TABLE idempotency_records (
+          tenant_id TEXT NOT NULL REFERENCES tenants(tenant_id),
+          op TEXT NOT NULL,
+          idempotency_key TEXT NOT NULL,
+          request_digest TEXT NOT NULL,
+          batch_id TEXT NOT NULL REFERENCES batches(batch_id),
+          created_at INTEGER NOT NULL,
+          PRIMARY KEY (tenant_id, op, idempotency_key)
+        );
+        CREATE TABLE execution_intent_records (
+          tenant_id TEXT NOT NULL REFERENCES tenants(tenant_id),
+          execution_intent_id TEXT NOT NULL,
+          request_digest TEXT NOT NULL,
+          batch_id TEXT NOT NULL REFERENCES batches(batch_id),
+          created_at INTEGER NOT NULL,
+          PRIMARY KEY (tenant_id, execution_intent_id)
+        );
+        CREATE TABLE quota_ledger (
+          entry_id TEXT PRIMARY KEY,
+          tenant_id TEXT NOT NULL REFERENCES tenants(tenant_id),
+          batch_id TEXT NOT NULL,
+          job_id TEXT NOT NULL,
+          reservation_id TEXT NOT NULL,
+          fee_kind TEXT NOT NULL,
+          phase TEXT NOT NULL,
+          weighted_ms INTEGER NOT NULL,
+          reason TEXT NOT NULL,
+          at INTEGER NOT NULL
+        );
+        CREATE TABLE artifact_owners (
+          artifact_id TEXT PRIMARY KEY,
+          tenant_id TEXT NOT NULL REFERENCES tenants(tenant_id),
+          media_kind TEXT NOT NULL,
+          label TEXT NOT NULL,
+          url TEXT NOT NULL,
+          created_at INTEGER NOT NULL
+        );
+        CREATE TABLE merge_jobs (
+          merge_job_id TEXT PRIMARY KEY,
+          tenant_id TEXT NOT NULL REFERENCES tenants(tenant_id),
+          project_id TEXT NOT NULL,
+          status TEXT NOT NULL,
+          clip_artifact_ids_json TEXT NOT NULL,
+          audio_artifact_id TEXT,
+          output_artifact_id TEXT NOT NULL,
+          created_at INTEGER NOT NULL
+        );
+      `);
+
+      legacyDb
+        .prepare(`INSERT INTO tenants VALUES ('tenant_alpha', '旧库客户 A', ?, 30000, 0)`)
+        .run(500 * UNIT_WEIGHTED_MS);
+      legacyDb
+        .prepare(`INSERT INTO quotes VALUES ('qt_legacy', 'qtok_legacy', 'tenant_alpha', 'proj_leg', 1, 'v1', 30000, ?, '{}', ?)`)
+        .run(now + 600_000, now);
+      legacyDb
+        .prepare(`INSERT INTO approvals VALUES ('apr_legacy', 'intent_legacy', 'tenant_alpha', 'proj_leg', 1, 'v1', 'qt_legacy', 'qtok_legacy', 30000, 30000, '{}', '{}', ?, 1, ?)`)
+        .run(now + 600_000, now);
+      legacyDb
+        .prepare(`INSERT INTO batches VALUES ('batch_legacy_1', 'apr_legacy', 'intent_legacy', 'tenant_alpha', 'proj_leg', 'idem_legacy_30k', 'dig_legacy', 'v1', 'normal', ?)`)
+        .run(now);
+      legacyDb
+        .prepare(`INSERT INTO jobs VALUES ('job_legacy_1', 'batch_legacy_1', 'tenant_alpha', 'n_vid1', 'vid_1', 'video', 'omni', 'minimax-h3-omni', 'up_legacy_1', 'running', '[{"reservationId":"rsv_leg_1","feeKind":"video_base","weightedMs":30000,"phase":"reserved"}]', '{}', NULL, NULL, ?, ?)`)
+        .run(now, now);
+      legacyDb
+        .prepare(`INSERT INTO idempotency_records VALUES ('tenant_alpha', 'batch', 'idem_legacy_30k', 'dig_legacy', 'batch_legacy_1', ?)`)
+        .run(now);
+      legacyDb
+        .prepare(`INSERT INTO execution_intent_records VALUES ('tenant_alpha', 'intent_legacy', 'dig_legacy', 'batch_legacy_1', ?)`)
+        .run(now);
+      legacyDb
+        .prepare(`INSERT INTO quota_ledger VALUES ('led_leg_1', 'tenant_alpha', 'batch_legacy_1', 'job_legacy_1', 'rsv_leg_1', 'video_base', 'reserved', 30000, '旧库在途预占', ?)`)
+        .run(now);
+      legacyDb
+        .prepare(`INSERT INTO merge_jobs VALUES ('merge_legacy_1', 'tenant_alpha', 'proj_leg', 'succeeded', '["art_old_1","art_old_2"]', 'art_old_bgm', 'art_old_out', ?)`)
+        .run(now);
+      legacyDb.close();
+
+      // 2. Open legacy DB with upgraded SqliteBffStore -> must migrate cleanly!
+      const upgraded = new SqliteBffStore(dbPath);
+      const app1 = createBffApp(upgraded);
+      expect(upgraded.getSchemaVersion()).toBe(CURRENT_SCHEMA_VERSION);
+      const firstInstanceId = upgraded.getLedgerInstanceId();
+      expect(firstInstanceId).toMatch(/^bff_ledger_/);
+
+      // Integrity check ok & old in-flight 30,000 wms order resolves by original idempotencyKey!
+      const integrity = upgraded.db.query<{ integrity_check: string }, []>(`PRAGMA integrity_check`).get();
+      expect(integrity?.integrity_check).toBe("ok");
+
+      const legacyResolved = await jsonReq<{ ok: true; found: true; batch: AcceptedBatch }>(
+        app1,
+        "/api/jobs/resolve",
+        {
+          method: "POST",
+          headers: ALPHA_AUTH,
+          body: JSON.stringify({ op: "batch", idempotencyKey: "idem_legacy_30k" }),
+        },
+      );
+      expect(legacyResolved.status).toBe(200);
+      expect(legacyResolved.body.found).toBe(true);
+      expect(legacyResolved.body.batch.batchId).toBe("batch_legacy_1");
+
+      // Legacy merge row remains queryable with legacy=true and ZERO fabricated trim points!
+      const legacyMerge = await jsonReq(app1, "/api/merge/jobs/merge_legacy_1", { headers: ALPHA_AUTH });
+      expect(legacyMerge.status).toBe(200);
+      expect(legacyMerge.body.job.legacy).toBe(true);
+      expect(legacyMerge.body.job.clips).toEqual([]);
+      expect(legacyMerge.body.job.legacyClipArtifactIds).toEqual(["art_old_1", "art_old_2"]);
+
+      // 3. P1-2: On this migrated DB, generate 3 clips + duplicate clip with 0-3s & 2-5s trims + audio, then submit ONE master batch!
+      const gMaster = createDemoClayStoryboard(now + 10_000, "p12");
+      const vIds = gMaster.nodes.filter((n) => n.kind === "video").map((n) => n.id);
+      const qV = await jsonReq<{ ok: true; quote: ServerQuote }>(app1, "/api/quote", {
+        method: "POST",
+        headers: ALPHA_AUTH,
+        body: JSON.stringify({ graph: gMaster, nodeIds: vIds }),
+      });
+      const aprV = await jsonReq(app1, "/api/approvals", {
+        method: "POST",
+        headers: ALPHA_AUTH,
+        body: JSON.stringify({ quoteId: qV.body.quote.quoteId, executionIntentId: "intent_p12_vids" }),
+      });
+      const subV = await jsonReq<{ ok: true; batch: AcceptedBatch }>(app1, "/api/batches", {
+        method: "POST",
+        headers: ALPHA_AUTH,
+        body: JSON.stringify({
+          graph: gMaster,
+          approvalId: aprV.body.approval.approvalId,
+          quoteToken: qV.body.quote.quoteToken,
+          idempotencyKey: "idem_p12_vids",
+          executionIntentId: "intent_p12_vids",
+          nodeIds: vIds,
+        }),
+      });
+      expect(subV.status).toBe(201);
+      const advV = await jsonReq<{ ok: true; batch: AcceptedBatch }>(
+        app1,
+        `/api/batches/${subV.body.batch.batchId}/advance`,
+        { method: "POST", headers: ALPHA_AUTH, body: "{}" },
+      );
+
+      // Build timeline with duplicate source clip (0-3s + 2-5s + 0.5s xfade) + audio track!
+      const v1Job = advV.body.batch.jobs[0]!;
+      const v1Orig = v1Job.artifactIds.orig!;
+      gMaster.timeline.clips = [
+        {
+          clipId: "clip_reuse_1",
+          sourceNodeId: v1Job.nodeId,
+          artifactId: v1Orig,
+          artifactVariant: "orig",
+          label: "复用段 1",
+          trimStartSec: 0,
+          trimEndSec: 3,
+          order: 0,
+          transitionAfter: { type: "xfade", durationSec: 0.5 },
+        },
+        {
+          clipId: "clip_reuse_2",
+          sourceNodeId: v1Job.nodeId,
+          artifactId: v1Orig,
+          artifactVariant: "orig",
+          label: "复用段 2",
+          trimStartSec: 2,
+          trimEndSec: 5,
+          order: 1,
+          transitionAfter: { type: "cut", durationSec: 0 },
+        },
+      ];
+      gMaster.timeline.audioTrack = {
+        trackId: "aud_p12",
+        label: "暖冬八音盒配乐",
+        startSec: 0,
+        endSec: 5.5,
+        volume: 0.75,
+      };
+      const masterNode = gMaster.nodes.find((n) => n.kind === "master")!;
+      (masterNode.config as MasterNodeConfig).enhanceMode = "none";
+
+      const qM = await jsonReq<{ ok: true; quote: ServerQuote }>(app1, "/api/quote", {
+        method: "POST",
+        headers: ALPHA_AUTH,
+        body: JSON.stringify({ graph: gMaster, nodeIds: [masterNode.id] }),
+      });
+      expect(qM.status).toBe(200);
+      const aprM = await jsonReq(app1, "/api/approvals", {
+        method: "POST",
+        headers: ALPHA_AUTH,
+        body: JSON.stringify({ quoteId: qM.body.quote.quoteId, executionIntentId: "intent_p12_master" }),
+      });
+      const subM = await jsonReq<{ ok: true; batch: AcceptedBatch }>(app1, "/api/batches", {
+        method: "POST",
+        headers: ALPHA_AUTH,
+        body: JSON.stringify({
+          graph: gMaster,
+          approvalId: aprM.body.approval.approvalId,
+          quoteToken: qM.body.quote.quoteToken,
+          idempotencyKey: "idem_p12_master",
+          executionIntentId: "intent_p12_master",
+          nodeIds: [masterNode.id],
+        }),
+      });
+      expect(subM.status).toBe(201);
+      const masterMergeJobId = subM.body.batch.jobs[0]!.mergeJobId!;
+      expect(masterMergeJobId).toMatch(/^merge_/);
+
+      await jsonReq(app1, `/api/batches/${subM.body.batch.batchId}/advance`, {
+        method: "POST",
+        headers: ALPHA_AUTH,
+        body: "{}",
+      });
+      upgraded.close();
+
+      // 4. Reopen migrated DB a SECOND time (idempotent startup + restart persistence check!)
+      const reopened = new SqliteBffStore(dbPath);
+      const app2 = createBffApp(reopened);
+      expect(reopened.getLedgerInstanceId()).toBe(firstInstanceId);
+
+      // Recover full timeline & unique mergeJobId by original idempotencyKey AFTER restart!
+      const resolvedMergeAfterRestart = await jsonReq(app2, "/api/jobs/resolve", {
+        method: "POST",
+        headers: ALPHA_AUTH,
+        body: JSON.stringify({ op: "merge", idempotencyKey: "idem_p12_master" }),
+      });
+      expect(resolvedMergeAfterRestart.status).toBe(200);
+      expect(resolvedMergeAfterRestart.body.found).toBe(true);
+      expect(resolvedMergeAfterRestart.body.mergeJob.mergeJobId).toBe(masterMergeJobId);
+      expect(resolvedMergeAfterRestart.body.mergeJob.status).toBe("succeeded");
+      expect(resolvedMergeAfterRestart.body.mergeJob.isOfflineSample).toBe(true);
+      expect(resolvedMergeAfterRestart.body.mergeJob.clips).toHaveLength(2);
+      expect(resolvedMergeAfterRestart.body.mergeJob.clips[0].trimEndSec).toBe(3);
+      expect(resolvedMergeAfterRestart.body.mergeJob.clips[1].trimStartSec).toBe(2);
+      expect(resolvedMergeAfterRestart.body.mergeJob.audioTrack.label).toBe("暖冬八音盒配乐");
+
+      // 5. Reject unsupported future schema version without mutating file!
+      reopened.db.exec(`PRAGMA user_version = 999;`);
+      reopened.close();
+      expect(() => new SqliteBffStore(dbPath)).toThrow(/UNSUPPORTED_SCHEMA_VERSION/);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

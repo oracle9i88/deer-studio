@@ -77,6 +77,14 @@ export interface StandaloneEnhanceSpec {
   enhanceMode: Exclude<EnhanceMode, "none">;
 }
 
+export interface ResolvedArtifactMetadata {
+  artifactId: string;
+  mediaKind: "image" | "video" | "audio";
+  variant: "orig" | "enhanced";
+  durationSec?: number;
+  aspectRatio?: AspectRatio;
+}
+
 export interface QuoteLineItem {
   nodeId: string;
   nodeAlias: string;
@@ -89,6 +97,9 @@ export interface QuoteLineItem {
   routeChangeReason?: string;
   inputDigest: string;
   sourceArtifactId?: string;
+  /** Authoritative billed duration & ratio (for standalone enhance: locked to immutable source artifact!). */
+  durationSec?: number;
+  aspectRatio?: AspectRatio;
   baseWeightedMs: number;
   enhanceWeightedMs: number;
   totalWeightedMs: number;
@@ -131,6 +142,7 @@ export interface QuoteError {
     | "INVALID_TRANSITION_OVERLAP"
     | "MISSING_ENHANCED_ARTIFACT"
     | "MISSING_SOURCE_ARTIFACT"
+    | "MISSING_SOURCE_METADATA"
     | "INVALID_NODE_OP"
     | "EMPTY_BATCH";
   nodeId?: string;
@@ -245,6 +257,7 @@ export function computeBatchRequestDigest(params: {
   graph: CanvasGraph;
   nodeIds: string[];
   enhanceSpecs?: Record<string, StandaloneEnhanceSpec>;
+  artifactMetadata?: Record<string, ResolvedArtifactMetadata>;
 }): string {
   const uniqueIds = [...new Set(params.nodeIds)].sort();
   const nodeMap = new Map(params.graph.nodes.map((n) => [n.id, n]));
@@ -254,13 +267,26 @@ export function computeBatchRequestDigest(params: {
     if (!node) {
       return { nodeId, missing: true, enhanceSpec };
     }
+    if (enhanceSpec) {
+      const meta = params.artifactMetadata?.[enhanceSpec.sourceArtifactId];
+      // Standalone enhance digest binds strictly to immutable source artifact metadata + target enhance mode!
+      return {
+        nodeId,
+        kind: node.kind,
+        standaloneEnhance: {
+          sourceArtifactId: enhanceSpec.sourceArtifactId,
+          enhanceMode: enhanceSpec.enhanceMode,
+          durationSec: meta?.durationSec ?? null,
+          aspectRatio: meta?.aspectRatio ?? null,
+          variant: meta?.variant ?? null,
+        },
+      };
+    }
     return {
       nodeId,
       kind: node.kind,
       inputDigest: computeNodeInputDigest(params.graph, node),
-      enhanceSpec: enhanceSpec
-        ? { sourceArtifactId: enhanceSpec.sourceArtifactId, enhanceMode: enhanceSpec.enhanceMode }
-        : null,
+      standaloneEnhance: null,
     };
   });
   return stableDigest({
@@ -303,6 +329,7 @@ export function evaluateBatchQuote(params: {
   nodeIds: string[];
   tenantId: string;
   enhanceSpecs?: Record<string, StandaloneEnhanceSpec>;
+  artifactMetadata?: Record<string, ResolvedArtifactMetadata>;
   capabilities?: GatewayCapabilities;
   now?: number;
   ttlMs?: number;
@@ -365,6 +392,8 @@ export function evaluateBatchQuote(params: {
       const standaloneSpec = params.enhanceSpecs?.[node.id];
 
       // Standalone enhance-only retry on an existing immutable original artifact (NEVER regenerates base video!)
+      // Codex P0-3: Strictly price & validate from the immutable source artifact's actual duration & aspectRatio,
+      // NEVER from the editable draft node config!
       if (standaloneSpec) {
         if (!standaloneSpec.sourceArtifactId?.trim()) {
           return {
@@ -376,18 +405,46 @@ export function evaluateBatchQuote(params: {
             },
           };
         }
-        const enhanceErr = validateEnhanceRatio(standaloneSpec.enhanceMode, cfg.ratio, capabilities, node.id);
+        const sourceMeta = params.artifactMetadata?.[standaloneSpec.sourceArtifactId];
+        if (
+          !sourceMeta ||
+          sourceMeta.mediaKind !== "video" ||
+          typeof sourceMeta.durationSec !== "number" ||
+          !Number.isFinite(sourceMeta.durationSec) ||
+          sourceMeta.durationSec <= 0 ||
+          !sourceMeta.aspectRatio
+        ) {
+          return {
+            ok: false,
+            error: {
+              code: "MISSING_SOURCE_METADATA",
+              nodeId: node.id,
+              message: `原片产物 (${standaloneSpec.sourceArtifactId}) 缺少真实时长或画幅元数据，拒绝按草稿参数计价；请先补齐源片信息或重新生成原片。`,
+            },
+          };
+        }
+
+        const enhanceErr = validateEnhanceRatio(
+          standaloneSpec.enhanceMode,
+          sourceMeta.aspectRatio,
+          capabilities,
+          node.id,
+        );
         if (enhanceErr) return { ok: false, error: enhanceErr };
 
-        const sec = Math.max(4, Math.min(30, Math.round(cfg.seconds)));
-        const enhWms = sec * (STANDALONE_ENHANCE_MS_PER_SEC[standaloneSpec.enhanceMode] ?? 0);
+        const billedMs = Math.round(sourceMeta.durationSec * 1000);
+        const enhRate = STANDALONE_ENHANCE_MS_PER_SEC[standaloneSpec.enhanceMode] ?? 0;
+        const enhWms = Math.round((billedMs * enhRate) / 1000);
         const enhDigest = stableDigest({
-          base: inputDigest,
-          standaloneEnhance: {
-            sourceArtifactId: standaloneSpec.sourceArtifactId,
-            enhanceMode: standaloneSpec.enhanceMode,
-          },
+          op: "standalone_enhance",
+          sourceArtifactId: standaloneSpec.sourceArtifactId,
+          enhanceMode: standaloneSpec.enhanceMode,
+          sourceDurationSec: sourceMeta.durationSec,
+          sourceAspectRatio: sourceMeta.aspectRatio,
+          sourceVariant: sourceMeta.variant,
         });
+        const draftDiffers =
+          cfg.seconds !== sourceMeta.durationSec || cfg.ratio !== sourceMeta.aspectRatio;
         items.push({
           nodeId: node.id,
           nodeAlias: node.alias,
@@ -396,17 +453,21 @@ export function evaluateBatchQuote(params: {
           requestedRoute: "enhance",
           resolvedRoute: "enhance",
           resolvedModel: capabilities.enhance.modelName,
-          routeChanged: false,
-          routeChangeReason: `基于现有不可变原片 (${standaloneSpec.sourceArtifactId}) 单独补精修，不重新生成原片`,
+          routeChanged: draftDiffers,
+          routeChangeReason: draftDiffers
+            ? `已锁定原片实际规格 ${sourceMeta.durationSec}s · ${sourceMeta.aspectRatio} 计费（草稿已改为 ${cfg.seconds}s · ${cfg.ratio}，如需精修新版请先重生成原片）`
+            : `基于现有不可变原片 (${standaloneSpec.sourceArtifactId} · ${sourceMeta.durationSec}s · ${sourceMeta.aspectRatio}) 单独补精修，不重新生成原片`,
           inputDigest: enhDigest,
           sourceArtifactId: standaloneSpec.sourceArtifactId,
+          durationSec: sourceMeta.durationSec,
+          aspectRatio: sourceMeta.aspectRatio,
           baseWeightedMs: 0,
           enhanceWeightedMs: enhWms,
           totalWeightedMs: enhWms,
           feeBreakdown: [
             {
               feeKind: "enhance",
-              label: `独立精修 ${capabilities.enhance.modelName} (${standaloneSpec.enhanceMode} · ${sec}s · 保留原片)`,
+              label: `独立精修 ${capabilities.enhance.modelName} (${standaloneSpec.enhanceMode} · 原片实际 ${sourceMeta.durationSec}s · 保留原片)`,
               weightedMs: enhWms,
             },
           ],
@@ -492,6 +553,8 @@ export function evaluateBatchQuote(params: {
         routeChanged,
         routeChangeReason,
         inputDigest,
+        durationSec: sec,
+        aspectRatio: cfg.ratio,
         baseWeightedMs: baseWms,
         enhanceWeightedMs: enhWms,
         totalWeightedMs: baseWms + enhWms,
@@ -534,10 +597,16 @@ export function evaluateBatchQuote(params: {
           };
         }
 
+        const selectedArtifactMeta = clip.artifactId
+          ? params.artifactMetadata?.[clip.artifactId]
+          : undefined;
+
         const sourceMaxSec =
-          srcNode.kind === "video"
-            ? Math.max(4, Math.min(30, Math.round((srcNode.config as VideoNodeConfig).seconds)))
-            : 30;
+          typeof selectedArtifactMeta?.durationSec === "number" && selectedArtifactMeta.durationSec > 0
+            ? selectedArtifactMeta.durationSec
+            : srcNode.kind === "video"
+              ? Math.max(4, Math.min(30, Math.round((srcNode.config as VideoNodeConfig).seconds)))
+              : 30;
         if (
           !Number.isFinite(clip.trimStartSec) ||
           !Number.isFinite(clip.trimEndSec) ||
@@ -550,7 +619,7 @@ export function evaluateBatchQuote(params: {
             error: {
               code: "INVALID_TIMELINE_CLIP",
               nodeId: node.id,
-              message: `片段「${clip.label}」裁点 [${clip.trimStartSec}s–${clip.trimEndSec}s] 非法或超出片源时长 (${sourceMaxSec}s)，请修正后再询价。`,
+              message: `片段「${clip.label}」裁点 [${clip.trimStartSec}s–${clip.trimEndSec}s] 非法或超出片源实际时长 (${sourceMaxSec}s)，请修正后再询价。`,
             },
           };
         }
@@ -558,7 +627,9 @@ export function evaluateBatchQuote(params: {
         // Verify enhanced variant actually exists before permitting merge/enhance quote
         if (clip.artifactVariant === "enhanced") {
           const hasEnhancedAsset =
-            Boolean(srcNode.enhancedPreviewUrl) || Boolean(clip.artifactId?.startsWith("art_enh_"));
+            selectedArtifactMeta?.variant === "enhanced" ||
+            Boolean(srcNode.enhancedPreviewUrl) ||
+            Boolean(clip.artifactId?.startsWith("art_enh_"));
           if (!hasEnhancedAsset) {
             return {
               ok: false,
@@ -575,7 +646,9 @@ export function evaluateBatchQuote(params: {
         clipDurations.push(clipDur);
         inputTotalSec += clipDur;
 
-        if (srcNode.kind === "video") {
+        if (selectedArtifactMeta?.aspectRatio) {
+          derivedRatios.add(selectedArtifactMeta.aspectRatio);
+        } else if (srcNode.kind === "video") {
           derivedRatios.add((srcNode.config as VideoNodeConfig).ratio);
         } else if (srcNode.kind === "image") {
           derivedRatios.add((srcNode.config as ImageNodeConfig).ratio);

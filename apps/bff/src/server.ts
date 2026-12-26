@@ -165,14 +165,16 @@ export function createBffApp(store: SqliteBffStore, options: BffServerOptions = 
     await next();
   });
 
-  // Public health & capabilities endpoints (zero secrets)
+  // Public health & capabilities endpoints (zero secrets; exposes persistent ledgerInstanceId for strict P0-1 affinity!)
   app.get("/api/health", (c) =>
     c.json({
       ok: true,
       service: "deer-studio-bff",
       mode,
+      ledgerInstanceId: store.getLedgerInstanceId(),
+      schemaVersion: store.getSchemaVersion(),
       storage: "sqlite-wal",
-      version: "0.2.0-m1b-offline",
+      version: "0.3.0-m1b-offline",
     }),
   );
 
@@ -352,6 +354,11 @@ export function createBffApp(store: SqliteBffStore, options: BffServerOptions = 
       return c.json({ ok: false, code: res.code, message: res.message }, res.status);
     }
     return c.json({ ok: true, job: res.job, replayed: res.replayed }, res.replayed ? 200 : 201);
+  });
+
+  app.get("/api/merge/jobs", (c) => {
+    const tenantId = c.get("tenantId");
+    return c.json({ ok: true, jobs: store.listMergeJobs(tenantId) });
   });
 
   app.get("/api/merge/jobs/:mergeJobId", (c) => {
