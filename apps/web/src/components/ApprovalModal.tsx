@@ -1,6 +1,6 @@
 import React from "react";
 import { formatUnits, type ChaosMode } from "@deer-studio/core";
-import { AlertTriangle, CheckCircle2, Lock, RefreshCw, X } from "lucide-react";
+import { AlertTriangle, CheckCircle2, Lock, RefreshCw, ShieldAlert, X } from "lucide-react";
 import { useStudioStore } from "@/store/useStudioStore";
 
 export const ApprovalModal: React.FC = () => {
@@ -9,6 +9,8 @@ export const ApprovalModal: React.FC = () => {
     setOpenModal,
     activeQuote,
     activeQuoteError,
+    activeEnhanceSpecs,
+    pendingQuoteGuard,
     activeExecutionIntentId,
     isSubmittingApproval,
     usage,
@@ -16,11 +18,15 @@ export const ApprovalModal: React.FC = () => {
     setChaosMode,
     requestQuoteForNodes,
     confirmApprovalAndSubmit,
+    reconcilePendingRuns,
   } = useStudioStore();
 
   if (openModal !== "approval") return null;
 
   const escalatedCount = activeQuote?.items.filter((i) => i.routeChanged).length ?? 0;
+  const isStandaloneEnhance = Boolean(
+    activeQuote && activeQuote.items.every((i) => i.op === "enhance" && i.sourceArtifactId),
+  );
   const expiresStr = activeQuote
     ? new Date(activeQuote.expiresAt).toLocaleTimeString("zh-CN", {
         hour: "2-digit",
@@ -41,7 +47,11 @@ export const ApprovalModal: React.FC = () => {
           <div className="flex items-center gap-2">
             <Lock className="w-4 h-4 text-[#df9e42]" />
             <h2 className="text-[16px] font-semibold text-[#f1f4f2]">
-              模拟报价与一次性审批
+              {pendingQuoteGuard && !activeQuote
+                ? "存在待核对/未决任务 · 已暂停新开单"
+                : isStandaloneEnhance
+                  ? "单独补精修报价（保留原片）"
+                  : "模拟报价与一次性审批"}
             </h2>
           </div>
           <button
@@ -56,6 +66,51 @@ export const ApprovalModal: React.FC = () => {
         </div>
 
         <div className="flex-1 overflow-y-auto p-5 space-y-4">
+          {/* Codex First-Batch A: Pending/Unknown Guard Banner (blocks duplicate creation while unresolved!) */}
+          {pendingQuoteGuard && pendingQuoteGuard.blockedNodes.length > 0 && (
+            <div className="p-4 rounded-lg bg-[#df9e42]/14 border border-[#df9e42]/60 text-[13px] text-[#f6d198] space-y-3">
+              <div className="flex items-start gap-2.5">
+                <ShieldAlert className="w-5 h-5 shrink-0 text-[#df9e42] mt-0.5" />
+                <div className="space-y-1">
+                  <div className="text-[14px] font-semibold text-[#f6c478]">
+                    {activeQuote
+                      ? `已自动跳过 ${pendingQuoteGuard.blockedNodes.length} 个待核对/执行中镜头，仅对无关镜头询价：`
+                      : `以下 ${pendingQuoteGuard.blockedNodes.length} 个镜头存在未决任务，严禁另开新单以防重复扣费：`}
+                  </div>
+                  <ul className="list-disc pl-4 space-y-0.5 text-[#f6d198]">
+                    {pendingQuoteGuard.blockedNodes.map((b) => (
+                      <li key={b.nodeId}>
+                        <strong>{b.nodeTitle}</strong>（状态：
+                        {b.status === "unknown"
+                          ? "丢回执待核对"
+                          : b.status === "submitting"
+                            ? "提交中"
+                            : "执行中"}
+                        ）
+                      </li>
+                    ))}
+                  </ul>
+                  <div className="text-[12px] text-[#e5c28a]">
+                    请先点击下方「立即核对找回原单」确认网关受理结果；确认完成后仍可随时发起主动再生成。
+                  </div>
+                </div>
+              </div>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={async () => {
+                    await reconcilePendingRuns(true);
+                    setOpenModal(null);
+                  }}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-md bg-[#df9e42] text-[#0b0e0d] text-[13px] font-semibold hover:bg-[#eab05c] cursor-pointer"
+                >
+                  <RefreshCw className="w-3.5 h-3.5" />
+                  <span>立即核对找回原单</span>
+                </button>
+              </div>
+            </div>
+          )}
+
           {activeQuoteError && (
             <div className="p-3.5 rounded-lg bg-[#d15b4b]/15 border border-[#d15b4b]/60 text-[14px] text-[#f2b3a9] flex items-start gap-2.5">
               <AlertTriangle className="w-5 h-5 shrink-0 text-[#d15b4b] mt-0.5" />
@@ -65,15 +120,15 @@ export const ApprovalModal: React.FC = () => {
 
           {activeQuote && (
             <>
-              {/* Clean Top Summary (per Codex UX feedback: concise count, escalation, expiry & total first) */}
               <div className="p-4 rounded-lg bg-[#161d1a] border border-[#34433c] flex flex-wrap items-center justify-between gap-3 tabular-nums">
                 <div className="space-y-0.5">
                   <div className="text-[14px] font-semibold text-[#f1f4f2]">
-                    本次共生成 {activeQuote.items.length} 项
-                    {escalatedCount > 0 ? `（含 ${escalatedCount} 项路由升档）` : ""}
+                    {isStandaloneEnhance
+                      ? `本次仅对现有原片补精修 ${activeQuote.items.length} 项（不重新生成原片）`
+                      : `本次共生成 ${activeQuote.items.length} 项${escalatedCount > 0 ? `（含 ${escalatedCount} 项路由升档）` : ""}`}
                   </div>
                   <div className="text-[13px] text-[#98a8a0]">
-                    本地模拟报价 · 有效期至 {expiresStr} · 当前可用 {usage.availableUnitsDisplay} 支
+                    有效期至 {expiresStr} · 当前可用 {usage.availableUnitsDisplay} 支
                   </div>
                 </div>
                 <div className="text-right shrink-0">
@@ -106,10 +161,16 @@ export const ApprovalModal: React.FC = () => {
                       </div>
                     </div>
 
-                    {item.routeChanged && item.routeChangeReason && (
-                      <div className="px-3 py-2 rounded bg-[#df9e42]/14 border border-[#df9e42]/50 text-[13px] text-[#f6c478] flex items-center gap-2">
+                    {item.routeChangeReason && (
+                      <div
+                        className={`px-3 py-2 rounded text-[13px] flex items-center gap-2 ${
+                          item.routeChanged
+                            ? "bg-[#df9e42]/14 border border-[#df9e42]/50 text-[#f6c478]"
+                            : "bg-[#3ca374]/12 border border-[#3ca374]/40 text-[#86dbb5]"
+                        }`}
+                      >
                         <AlertTriangle className="w-4 h-4 shrink-0" />
-                        <span>改价提醒：{item.routeChangeReason}</span>
+                        <span>{item.routeChanged ? `改价提醒：${item.routeChangeReason}` : item.routeChangeReason}</span>
                       </div>
                     )}
 
@@ -136,7 +197,6 @@ export const ApprovalModal: React.FC = () => {
                 ))}
               </div>
 
-              {/* Technical Ledger & Execution Intent Details (collapsed cleanly) */}
               <details className="rounded-lg bg-[#0e1210] border border-[#242f2a] px-3.5 py-2.5 text-[13px] text-[#98a8a0]">
                 <summary className="cursor-pointer text-[#c5d0ca] font-medium flex items-center justify-between">
                   <span>精确计费明细与执行意图 ID（{activeQuote.totalWeightedMs.toLocaleString()} weightedMs）</span>
@@ -153,6 +213,7 @@ export const ApprovalModal: React.FC = () => {
                         void requestQuoteForNodes(
                           activeQuote.items.map((i) => i.nodeId),
                           true,
+                          activeEnhanceSpecs ?? undefined,
                         )
                       }
                       className="inline-flex items-center gap-1 text-[#df9e42] hover:underline cursor-pointer"
@@ -164,10 +225,9 @@ export const ApprovalModal: React.FC = () => {
                 </div>
               </details>
 
-              {/* M1a Offline Resilience Drill Selector */}
               <label className="block space-y-1.5 pt-1">
                 <span className="text-[13px] font-medium text-[#98a8a0]">
-                  M1a 本地模拟演练模式（持久化至本地模拟网关）
+                  本地离线演练模式（用于验收丢回执/部分失败/精修降级）
                 </span>
                 <select
                   value={chaosMode}
@@ -198,7 +258,7 @@ export const ApprovalModal: React.FC = () => {
             onClick={() => setOpenModal(null)}
             className="px-4 py-2 rounded-md text-[14px] text-[#98a8a0] hover:text-[#f1f4f2] disabled:opacity-40 cursor-pointer"
           >
-            取消
+            关闭
           </button>
           {activeQuote && (
             <button
@@ -211,7 +271,9 @@ export const ApprovalModal: React.FC = () => {
               <span>
                 {isSubmittingApproval
                   ? "正在提交受理…"
-                  : `批准并执行（上限 ${activeQuote.displayUnits} 支）`}
+                  : isStandaloneEnhance
+                    ? `批准仅补精修（上限 ${activeQuote.displayUnits} 支）`
+                    : `批准并执行（上限 ${activeQuote.displayUnits} 支）`}
               </span>
             </button>
           )}

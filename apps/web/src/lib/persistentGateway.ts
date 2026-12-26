@@ -8,6 +8,7 @@ import {
   type LedgerEntry,
   type QuoteError,
   type ServerQuote,
+  type StandaloneEnhanceSpec,
   type SubmitBatchError,
 } from "@deer-studio/core";
 import { studioDb, type StoredGatewayStateRow } from "./db";
@@ -100,7 +101,13 @@ export async function getOrCreateExecutionIntent(params: {
   const scopeHash = stableDigest({
     contentRevision: params.quote.contentRevision,
     items: params.quote.items
-      .map((i) => ({ n: i.nodeId, d: i.inputDigest, r: i.resolvedRoute }))
+      .map((i) => ({
+        n: i.nodeId,
+        op: i.op,
+        d: i.inputDigest,
+        r: i.resolvedRoute,
+        src: i.sourceArtifactId ?? null,
+      }))
       .sort((a, b) => a.n.localeCompare(b.n)),
   });
   const intentKey = `${params.tenantId}::${params.projectId}::${scopeHash}`;
@@ -148,6 +155,7 @@ export const persistentGateway = {
     graph: CanvasGraph;
     nodeIds: string[];
     tenantId: string;
+    enhanceSpecs?: Record<string, StandaloneEnhanceSpec>;
   }): Promise<{ ok: true; quote: ServerQuote } | { ok: false; error: QuoteError }> {
     return withGatewayTx(async (gw) => {
       const res = gw.createQuote(params);
@@ -167,6 +175,7 @@ export const persistentGateway = {
     executionIntentId: string;
     idempotencyKey: string;
     nodeIds: string[];
+    enhanceSpecs?: Record<string, StandaloneEnhanceSpec>;
     chaosMode: ChaosMode;
   }): Promise<
     | { ok: true; approval: ApprovalRecord; batch: AcceptedBatch }
@@ -195,6 +204,7 @@ export const persistentGateway = {
         idempotencyKey: params.idempotencyKey,
         executionIntentId: params.executionIntentId,
         nodeIds: params.nodeIds,
+        enhanceSpecs: params.enhanceSpecs,
         chaosMode: params.chaosMode,
         now,
       });
@@ -240,16 +250,30 @@ export const persistentGateway = {
     });
   },
 
-  /** Pure read/query reconciliation (NEVER triggers fake completion or defaults missing jobs to succeeded!). */
+  /**
+   * Pure read/query reconciliation distinguishing:
+   * - `{ ok: true, found: true, batch }` (authoritatively accepted)
+   * - `{ ok: true, found: false }` (authoritatively never accepted)
+   * - `{ ok: false, error }` (query failed -> caller MUST keep `unknown`!)
+   */
   async resolveByIdempotency(params: {
     tenantId: string;
     op: "batch";
     idempotencyKey: string;
-  }): Promise<{ found: true; batch: AcceptedBatch } | { found: false }> {
-    return withGatewayTx(async (gw) => ({
-      result: gw.resolveByIdempotency(params),
-      mutate: false,
-    }));
+  }): Promise<
+    | { ok: true; found: true; batch: AcceptedBatch }
+    | { ok: true; found: false }
+    | { ok: false; error: string }
+  > {
+    try {
+      const res = await withGatewayTx(async (gw) => ({
+        result: gw.resolveByIdempotency(params),
+        mutate: false,
+      }));
+      return res.found ? { ok: true, found: true, batch: res.batch } : { ok: true, found: false };
+    } catch (e) {
+      return { ok: false, error: e instanceof Error ? e.message : "核对查询失败，状态仍未知" };
+    }
   },
 
   async getBatch(tenantId: string, batchId: string): Promise<AcceptedBatch | null> {

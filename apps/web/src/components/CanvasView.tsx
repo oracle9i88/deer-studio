@@ -30,6 +30,7 @@ interface StudioFlowNodeData extends Record<string, unknown> {
   runStatus?: string;
   stale?: boolean;
   onQuote: (nodeId: string) => void;
+  onReconcile: () => void;
   onCompare: (nodeId: string) => void;
 }
 
@@ -43,8 +44,9 @@ const KIND_LABELS: Record<StudioNodeKind, string> = {
 };
 
 const StudioNodeCard = memo(({ data, selected }: NodeProps<Node<StudioFlowNodeData>>) => {
-  const { node, resolvedPreviewUrl, hasCompare, runStatus, stale, onQuote, onCompare } = data;
+  const { node, resolvedPreviewUrl, hasCompare, runStatus, stale, onQuote, onReconcile, onCompare } = data;
   const canExecute = node.kind === "image" || node.kind === "video" || node.kind === "master";
+  const isPending = runStatus === "unknown" || runStatus === "submitting" || runStatus === "running";
 
   const statusTone =
     runStatus === "unknown"
@@ -126,12 +128,13 @@ const StudioNodeCard = memo(({ data, selected }: NodeProps<Node<StudioFlowNodeDa
               type="button"
               onClick={(e) => {
                 e.stopPropagation();
-                onQuote(node.id);
+                if (isPending) onReconcile();
+                else onQuote(node.id);
               }}
               className="flex items-center gap-1 text-[12px] font-semibold text-[#df9e42] hover:text-[#f3ba64] cursor-pointer"
             >
               <Play className="w-3 h-3" />
-              <span>询价</span>
+              <span>{runStatus === "unknown" ? "核对原单" : isPending ? "执行中" : "询价"}</span>
             </button>
           )}
         </div>
@@ -155,10 +158,12 @@ export const CanvasView: React.FC = () => {
     connectNodes,
     addQuickNode,
     requestQuoteForNodes,
+    reconcilePendingRuns,
     openABCompare,
   } = useStudioStore();
 
   const onQuote = useCallback((id: string) => void requestQuoteForNodes([id]), [requestQuoteForNodes]);
+  const onReconcile = useCallback(() => void reconcilePendingRuns(true), [reconcilePendingRuns]);
   const onCompare = useCallback((id: string) => openABCompare(id), [openABCompare]);
 
   const syncedNodes: Node<StudioFlowNodeData>[] = useMemo(
@@ -181,11 +186,12 @@ export const CanvasView: React.FC = () => {
             runStatus: latest?.status,
             stale: Boolean(latest?.staleReason),
             onQuote,
+            onReconcile,
             onCompare,
           },
         };
       }),
-    [graph.nodes, graph.projectId, resolvedAssetUrls, runs, selectedNodeId, onQuote, onCompare],
+    [graph.nodes, graph.projectId, resolvedAssetUrls, runs, selectedNodeId, onQuote, onReconcile, onCompare],
   );
 
   // Smooth local React Flow node state so dragging tracks pointer smoothly frame-by-frame,

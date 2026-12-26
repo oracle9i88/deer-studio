@@ -17,6 +17,10 @@ export interface StoredProjectRow {
 
 export interface StoredRunRow extends NodeRun {
   projectId: string;
+  /** Base node inputDigest (matches computeNodeInputDigest even for standalone enhance runs). */
+  baseInputDigest?: string;
+  /** Preserved original artifactId when op === "enhance". */
+  sourceArtifactId?: string;
 }
 
 export interface StoredArtifactRow {

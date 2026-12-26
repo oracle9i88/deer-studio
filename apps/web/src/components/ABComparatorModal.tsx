@@ -1,6 +1,15 @@
 import React, { useState } from "react";
-import { AlertTriangle, Play, X, ZoomIn, ZoomOut } from "lucide-react";
+import type { VideoNodeConfig } from "@deer-studio/core";
+import { AlertTriangle, Clock, Info, Sparkles, X, ZoomIn, ZoomOut } from "lucide-react";
 import { useStudioStore } from "@/store/useStudioStore";
+
+type EnhanceDisplayState =
+  | "completed"
+  | "failed"
+  | "running"
+  | "unrequested"
+  | "sample_demo"
+  | "empty";
 
 export const ABComparatorModal: React.FC = () => {
   const {
@@ -11,7 +20,7 @@ export const ABComparatorModal: React.FC = () => {
     graph,
     runs,
     resolvedAssetUrls,
-    requestQuoteForNodes,
+    requestStandaloneEnhanceQuote,
   } = useStudioStore();
   const [splitPct, setSplitPct] = useState(50);
   const [zoomed, setZoomed] = useState(false);
@@ -20,22 +29,67 @@ export const ABComparatorModal: React.FC = () => {
   const node = graph.nodes.find((n) => n.id === abTargetNodeId);
   if (!node) return null;
 
+  const nodeRuns = runs.filter((r) => r.nodeId === node.id && r.projectId === graph.projectId);
   const activeRun = node.activeRunId
-    ? runs.find((r) => r.runId === node.activeRunId)
-    : runs.find((r) => r.nodeId === node.id && r.projectId === graph.projectId);
-
-  // Codex truthfulness invariant: NEVER show fake demo enhanced image when actual enhance failed!
-  const hasRealRun = Boolean(activeRun);
-  const hasRealDualArtifacts = Boolean(activeRun?.artifactIds.orig && activeRun?.artifactIds.enhanced);
-  const enhanceFailed = Boolean(activeRun && activeRun.artifactIds.orig && !activeRun.artifactIds.enhanced);
+    ? nodeRuns.find((r) => r.runId === node.activeRunId) ?? nodeRuns[0]
+    : nodeRuns[0];
+  const latestRunningEnhance = nodeRuns.find(
+    (r) =>
+      (r.op === "enhance" || r.reservations.some((res) => res.feeKind === "enhance")) &&
+      (r.status === "submitting" || r.status === "running" || r.status === "unknown"),
+  );
 
   const rawOrig = node.previewUrl;
   const rawEnh = node.enhancedPreviewUrl;
   const origUrl = (rawOrig && resolvedAssetUrls[rawOrig]) || rawOrig;
   const enhUrl = (rawEnh && resolvedAssetUrls[rawEnh]) || rawEnh;
 
-  const isSampleDemo = !hasRealRun && Boolean(origUrl && enhUrl);
-  const canCompare = hasRealDualArtifacts || (isSampleDemo && !abIsDemoFallback) || abIsDemoFallback;
+  // Codex First-Batch B: Cleanly separate all 4 real enhance states (NEVER misreport unrequested enhance as failed!)
+  const hasRealRun = Boolean(activeRun);
+  const hasEnhanceRsv = Boolean(
+    activeRun &&
+      (activeRun.op === "enhance" || activeRun.reservations.some((r) => r.feeKind === "enhance")),
+  );
+  const enhanceRsv = activeRun?.reservations.find((r) => r.feeKind === "enhance");
+
+  let displayState: EnhanceDisplayState = "empty";
+  if (abIsDemoFallback && origUrl && enhUrl) {
+    displayState = "sample_demo";
+  } else if (latestRunningEnhance) {
+    displayState = "running";
+  } else if (hasRealRun && activeRun?.artifactIds.orig && activeRun?.artifactIds.enhanced && origUrl && enhUrl) {
+    displayState = "completed";
+  } else if (
+    hasRealRun &&
+    hasEnhanceRsv &&
+    activeRun?.artifactIds.orig &&
+    !activeRun?.artifactIds.enhanced &&
+    (enhanceRsv?.phase === "released" || Boolean(activeRun.error?.includes("精修")))
+  ) {
+    displayState = "failed";
+  } else if (hasRealRun && activeRun?.artifactIds.orig && !hasEnhanceRsv) {
+    displayState = "unrequested";
+  } else if (!hasRealRun && origUrl && enhUrl) {
+    displayState = "sample_demo";
+  }
+
+  const canStandaloneEnhance =
+    node.kind === "video" &&
+    Boolean(activeRun?.artifactIds.orig) &&
+    (displayState === "failed" || displayState === "unrequested");
+
+  const videoCfg = node.kind === "video" ? (node.config as VideoNodeConfig) : null;
+  const targetEnhanceMode =
+    videoCfg && videoCfg.inlineEnhance !== "none" ? videoCfg.inlineEnhance : "4k";
+
+  const subtitleByState: Record<EnhanceDisplayState, string> = {
+    completed: "同任务同时间点配对静帧对比（左：不可变原片 / 右：SeedVR2-7B-Sharp 精修）",
+    sample_demo: "示例对比：展示原片草稿与 SeedVR2-7B-Sharp 精修的同时间点静帧差异",
+    running: "精修任务处理中（原片保持不可变，精修完成后自动解锁卷帘对比）",
+    failed: "本次运行仅保留了不可变原片，精修产物未生成（精修预占已独立释放）",
+    unrequested: "该镜头本次仅生成原片，未启用精修任务（未发生失败或退费）",
+    empty: "当前节点尚未生成完整的原片与精修双产物。",
+  };
 
   return (
     <div
@@ -49,18 +103,12 @@ export const ABComparatorModal: React.FC = () => {
           <div>
             <h2 className="text-[16px] font-semibold text-[#f1f4f2]">
               A/B 卷帘对比 · {node.title}
-              {isSampleDemo ? "（示例静帧）" : ""}
+              {displayState === "sample_demo" ? "（示例静帧）" : ""}
             </h2>
-            <p className="text-[13px] text-[#98a8a0]">
-              {enhanceFailed
-                ? "本次运行仅保留了不可变原片，精修产物未生成（精修预占已独立释放）"
-                : isSampleDemo
-                  ? "示例对比：展示原片草稿与 SeedVR2-7B-Sharp 精修的同时间点静帧差异"
-                  : "同任务同时间点配对静帧对比（左：不可变原片 / 右：SeedVR2-7B-Sharp 精修）"}
-            </p>
+            <p className="text-[13px] text-[#98a8a0]">{subtitleByState[displayState]}</p>
           </div>
           <div className="flex items-center gap-2">
-            {canCompare && !enhanceFailed && (
+            {(displayState === "completed" || displayState === "sample_demo") && (
               <button
                 type="button"
                 onClick={() => setZoomed((z) => !z)}
@@ -82,24 +130,26 @@ export const ABComparatorModal: React.FC = () => {
         </div>
 
         <div className="p-5 space-y-4">
-          {enhanceFailed ? (
+          {displayState === "failed" && (
             <div className="space-y-4">
               <div className="p-3.5 rounded-lg bg-[#df9e42]/12 border border-[#df9e42]/50 text-[14px] text-[#f6c478] flex items-center justify-between gap-3 flex-wrap">
                 <div className="flex items-center gap-2">
                   <AlertTriangle className="w-5 h-5 shrink-0" />
                   <span>原片已保留，精修失败（已拒绝展示旧示例图以防误导）。</span>
                 </div>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setOpenModal(null);
-                    void requestQuoteForNodes([node.id], true);
-                  }}
-                  className="flex items-center gap-1.5 px-3.5 py-1.5 rounded-md bg-[#df9e42] text-[#0b0e0d] text-[13px] font-semibold cursor-pointer"
-                >
-                  <Play className="w-3.5 h-3.5" />
-                  <span>重新询价并重试精修</span>
-                </button>
+                {canStandaloneEnhance && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setOpenModal(null);
+                      void requestStandaloneEnhanceQuote(node.id, targetEnhanceMode);
+                    }}
+                    className="flex items-center gap-1.5 px-3.5 py-1.5 rounded-md bg-[#df9e42] text-[#0b0e0d] text-[13px] font-semibold hover:bg-[#eab05c] cursor-pointer"
+                  >
+                    <Sparkles className="w-3.5 h-3.5" />
+                    <span>仅重试精修（保留原片）</span>
+                  </button>
+                )}
               </div>
               {origUrl && (
                 <div className="relative aspect-video w-full overflow-hidden rounded-lg bg-[#0b0e0d] border border-[#242f2a]">
@@ -110,7 +160,61 @@ export const ABComparatorModal: React.FC = () => {
                 </div>
               )}
             </div>
-          ) : origUrl && enhUrl ? (
+          )}
+
+          {displayState === "unrequested" && (
+            <div className="space-y-4">
+              <div className="p-3.5 rounded-lg bg-[#161d1a] border border-[#34433c] text-[14px] text-[#c5d0ca] flex items-center justify-between gap-3 flex-wrap">
+                <div className="flex items-center gap-2">
+                  <Info className="w-5 h-5 shrink-0 text-[#5294d8]" />
+                  <span>未开启精修：该镜头目前仅含原片（{activeRun?.artifactIds.orig}）。</span>
+                </div>
+                {canStandaloneEnhance && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setOpenModal(null);
+                      void requestStandaloneEnhanceQuote(node.id, targetEnhanceMode);
+                    }}
+                    className="flex items-center gap-1.5 px-3.5 py-1.5 rounded-md bg-[#df9e42] text-[#0b0e0d] text-[13px] font-semibold hover:bg-[#eab05c] cursor-pointer"
+                  >
+                    <Sparkles className="w-3.5 h-3.5" />
+                    <span>单独发起 {targetEnhanceMode.toUpperCase()} 精修询价</span>
+                  </button>
+                )}
+              </div>
+              {origUrl && (
+                <div className="relative aspect-video w-full overflow-hidden rounded-lg bg-[#0b0e0d] border border-[#242f2a]">
+                  <img src={origUrl} alt="不可变原片" className="w-full h-full object-cover" />
+                  <div className="absolute top-3 left-3 px-2.5 py-1 rounded bg-[#0b0e0d]/85 text-[13px] text-[#f1f4f2]">
+                    原片（不可变 · {activeRun?.artifactIds.orig}）
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
+
+          {displayState === "running" && (
+            <div className="space-y-4">
+              <div className="p-3.5 rounded-lg bg-[#5294d8]/12 border border-[#5294d8]/50 text-[14px] text-[#a7ccf2] flex items-center gap-2">
+                <Clock className="w-5 h-5 shrink-0" />
+                <span>
+                  精修任务正在{latestRunningEnhance?.status === "unknown" ? "待核对恢复" : "处理中"}
+                  ，原片安全保留。
+                </span>
+              </div>
+              {origUrl && (
+                <div className="relative aspect-video w-full overflow-hidden rounded-lg bg-[#0b0e0d] border border-[#242f2a]">
+                  <img src={origUrl} alt="不可变原片" className="w-full h-full object-cover" />
+                  <div className="absolute top-3 left-3 px-2.5 py-1 rounded bg-[#0b0e0d]/85 text-[13px] text-[#f1f4f2]">
+                    原片（不可变 · {activeRun?.artifactIds.orig ?? "本地原片"}）
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
+
+          {(displayState === "completed" || displayState === "sample_demo") && origUrl && enhUrl && (
             <>
               <div className="relative aspect-video w-full overflow-hidden rounded-lg bg-[#0b0e0d] border border-[#242f2a] select-none">
                 <img
@@ -137,10 +241,14 @@ export const ABComparatorModal: React.FC = () => {
                   style={{ left: `${splitPct}%` }}
                 />
                 <div className="absolute top-3 left-3 px-2.5 py-1 rounded bg-[#0b0e0d]/85 text-[13px] text-[#f1f4f2]">
-                  {isSampleDemo ? "示例原片" : "原片（不可变）"}
+                  {displayState === "sample_demo"
+                    ? "示例原片"
+                    : `原片（不可变 · ${activeRun?.artifactIds.orig ?? ""}）`}
                 </div>
                 <div className="absolute top-3 right-3 px-2.5 py-1 rounded bg-[#0b0e0d]/85 text-[13px] text-[#3ca374]">
-                  {isSampleDemo ? "示例精修 (SeedVR2-7B-Sharp)" : "SeedVR2-7B-Sharp 精修"}
+                  {displayState === "sample_demo"
+                    ? "示例精修 (SeedVR2-7B-Sharp)"
+                    : `SeedVR2-7B-Sharp 精修 (${activeRun?.artifactIds.enhanced ?? ""})`}
                 </div>
               </div>
 
@@ -158,7 +266,9 @@ export const ABComparatorModal: React.FC = () => {
                 <span className="text-[13px] text-[#f1f4f2] tabular-nums w-10 text-right">{splitPct}%</span>
               </div>
             </>
-          ) : (
+          )}
+
+          {displayState === "empty" && (
             <div className="p-6 text-center text-[14px] text-[#98a8a0]">
               当前节点尚未生成完整的原片与精修双产物。
             </div>

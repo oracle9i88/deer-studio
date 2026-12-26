@@ -39,6 +39,7 @@ export const StoryboardView: React.FC = () => {
     createVideoSeriesFromKeyframes,
     syncVideoNodesToTimeline,
     requestQuoteForNodes,
+    reconcilePendingRuns,
     openABCompare,
     duplicateTimelineClip,
     updateTimelineClip,
@@ -125,7 +126,12 @@ export const StoryboardView: React.FC = () => {
 
               <button
                 type="button"
-                onClick={() => void requestQuoteForNodes(videoNodes.map((n) => n.id))}
+                onClick={() =>
+                  void requestQuoteForNodes(
+                    videoNodes.map((n) => n.id),
+                    activeNewBatchIds.length > 0 || failedVideoIds.length > 0,
+                  )
+                }
                 className={`flex items-center gap-1.5 px-3 py-1.5 rounded-md text-[13px] font-semibold transition-colors duration-150 cursor-pointer ${
                   failedVideoIds.length === 0 && activeNewBatchIds.length === 0
                     ? "bg-[#df9e42] text-[#0b0e0d] hover:bg-[#eab05c]"
@@ -152,8 +158,18 @@ export const StoryboardView: React.FC = () => {
                   e.target === node.id &&
                   (e.targetHandle === "firstFrame" || e.targetHandle === "lastFrame"),
               );
+              const hasEnhanceRsv = Boolean(
+                run && (run.op === "enhance" || run.reservations.some((r) => r.feeKind === "enhance")),
+              );
               const enhanceFailed = Boolean(
-                run && run.artifactIds.orig && !run.artifactIds.enhanced && run.error?.includes("精修"),
+                hasEnhanceRsv &&
+                  run?.artifactIds.orig &&
+                  !run?.artifactIds.enhanced &&
+                  (run.reservations.some((r) => r.feeKind === "enhance" && r.phase === "released") ||
+                    run.error?.includes("精修")),
+              );
+              const isPendingRun = Boolean(
+                run && (run.status === "unknown" || run.status === "submitting" || run.status === "running"),
               );
               const canCompare = Boolean(
                 node.enhancedPreviewUrl || (run?.artifactIds.orig && run?.artifactIds.enhanced),
@@ -216,16 +232,29 @@ export const StoryboardView: React.FC = () => {
                     </div>
 
                     <div className="flex items-center justify-between gap-2 pt-2.5 border-t border-[#242f2a]">
-                      <button
-                        type="button"
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          void requestQuoteForNodes([node.id], Boolean(run));
-                        }}
-                        className="text-[13px] font-semibold text-[#df9e42] hover:underline cursor-pointer"
-                      >
-                        {run ? "再生成询价" : "询价执行"}
-                      </button>
+                      {isPendingRun ? (
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            void reconcilePendingRuns(true);
+                          }}
+                          className="text-[13px] font-semibold text-[#df9e42] hover:underline cursor-pointer"
+                        >
+                          {run?.status === "unknown" ? "待核对 · 找回原单" : "执行中 · 核对状态"}
+                        </button>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            void requestQuoteForNodes([node.id], Boolean(run));
+                          }}
+                          className="text-[13px] font-semibold text-[#df9e42] hover:underline cursor-pointer"
+                        >
+                          {run ? "再生成询价" : "询价执行"}
+                        </button>
+                      )}
                       {(canCompare || enhanceFailed) && (
                         <button
                           type="button"
@@ -433,16 +462,29 @@ export const StoryboardView: React.FC = () => {
                       <span className="text-[13px] text-[#98a8a0]">
                         {run?.staleReason ? "草稿已改，待重绘" : run ? run.status : "就绪"}
                       </span>
-                      <button
-                        type="button"
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          void requestQuoteForNodes([node.id], Boolean(run));
-                        }}
-                        className="text-[13px] font-medium text-[#df9e42] hover:underline cursor-pointer"
-                      >
-                        询价重绘
-                      </button>
+                      {run && (run.status === "unknown" || run.status === "submitting" || run.status === "running") ? (
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            void reconcilePendingRuns(true);
+                          }}
+                          className="text-[13px] font-medium text-[#df9e42] hover:underline cursor-pointer"
+                        >
+                          {run.status === "unknown" ? "待核对 · 找回原单" : "执行中…"}
+                        </button>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            void requestQuoteForNodes([node.id], Boolean(run));
+                          }}
+                          className="text-[13px] font-medium text-[#df9e42] hover:underline cursor-pointer"
+                        >
+                          询价重绘
+                        </button>
+                      )}
                     </div>
                   </div>
                 </div>
@@ -583,6 +625,19 @@ export const StoryboardView: React.FC = () => {
                             className="w-14 rounded bg-[#161d1a] border border-[#242f2a] px-1.5 py-0.5 text-[#f1f4f2]"
                           />
                         </label>
+                        <select
+                          aria-label="采用产物版本"
+                          value={clip.artifactVariant}
+                          onChange={(e) =>
+                            updateTimelineClip(clip.clipId, {
+                              artifactVariant: e.target.value === "enhanced" ? "enhanced" : "orig",
+                            })
+                          }
+                          className="rounded bg-[#161d1a] border border-[#242f2a] px-1.5 py-0.5 text-[#f1f4f2]"
+                        >
+                          <option value="orig">原片</option>
+                          <option value="enhanced">精修版</option>
+                        </select>
                         {idx < graph.timeline.clips.length - 1 && (
                           <select
                             aria-label="转场方式"

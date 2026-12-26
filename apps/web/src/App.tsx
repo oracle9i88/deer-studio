@@ -143,11 +143,11 @@ export const App: React.FC = () => {
       <ExportImportModal />
       <FeedbackModal />
 
-      {/* Non-Overlapping Toast Banner */}
+      {/* Non-Overlapping Toast Banner (bottom-anchored on BOTH mobile & desktop so it NEVER covers TopBar / 待核对 strip!) */}
       {toast && (
         <div
           role="status"
-          className={`fixed top-[60px] md:top-auto md:bottom-5 left-1/2 -translate-x-1/2 z-50 max-w-[92vw] md:max-w-[540px] px-4 py-2.5 rounded-lg border shadow-xl flex items-center gap-3 text-[13px] ${
+          className={`fixed bottom-[114px] md:bottom-5 left-1/2 -translate-x-1/2 z-50 max-w-[92vw] md:max-w-[540px] px-4 py-2.5 rounded-lg border shadow-xl flex items-center gap-3 text-[13px] ${
             toast.tone === "error"
               ? "bg-[#261412] border-[#d15b4b]/60 text-[#f5c0b8]"
               : toast.tone === "warning"

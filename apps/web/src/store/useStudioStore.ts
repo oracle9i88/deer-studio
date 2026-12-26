@@ -17,9 +17,11 @@ import {
   type CanvasGraph,
   type CanvasNode,
   type ChaosMode,
+  type EnhanceMode,
   type LedgerEntry,
   type PlanCanvasPayload,
   type ServerQuote,
+  type StandaloneEnhanceSpec,
   type StudioNodeKind,
   type TimelineAudioTrack,
   type TimelineClip,
@@ -104,6 +106,10 @@ export interface StudioState {
   lastCreatedBatchNodeIds: string[];
   activeQuote: ServerQuote | null;
   activeQuoteError: string | null;
+  activeEnhanceSpecs: Record<string, StandaloneEnhanceSpec> | null;
+  pendingQuoteGuard: {
+    blockedNodes: Array<{ nodeId: string; nodeTitle: string; status: string }>;
+  } | null;
   activeExecutionIntentId: string | null;
   activeApproval: ApprovalRecord | null;
   isSubmittingApproval: boolean;
@@ -172,7 +178,15 @@ export interface StudioState {
   undoLastProposal: () => void;
 
   // Quoting, single-flight approval lock, execution & query-only reconciliation
-  requestQuoteForNodes: (nodeIds: string[], forceNewIntent?: boolean) => Promise<void>;
+  requestQuoteForNodes: (
+    nodeIds: string[],
+    forceNewIntent?: boolean,
+    enhanceSpecs?: Record<string, StandaloneEnhanceSpec>,
+  ) => Promise<void>;
+  requestStandaloneEnhanceQuote: (
+    nodeId: string,
+    enhanceMode?: Exclude<EnhanceMode, "none">,
+  ) => Promise<void>;
   confirmApprovalAndSubmit: () => Promise<void>;
   reconcilePendingRuns: (includeUnknown?: boolean) => Promise<void>;
   testCrossTenantMergeGuard: () => Promise<void>;
@@ -228,7 +242,8 @@ function refreshRunStaleness(graph: CanvasGraph, runs: StoredRunRow[]): StoredRu
     const node = nodeMap.get(run.nodeId);
     if (!node) return run;
     const currentDigest = computeNodeInputDigest(graph, node);
-    if (currentDigest !== run.inputDigest) {
+    const compareDigest = run.baseInputDigest ?? run.inputDigest;
+    if (currentDigest !== compareDigest) {
       return {
         ...run,
         staleReason: "上游镜头或节点参数已变更，建议重新询价重算",
@@ -328,23 +343,47 @@ async function applyBatchOutcomesToProject(params: {
       const node = targetGraph.nodes.find((n) => n.id === run.nodeId);
       if (!node) continue;
 
-      // Reject late/stale runs whose inputDigest no longer matches OR that are older than current activeRun
+      // Compare base node inputDigest (works identically for full runs AND standalone enhance retries!)
       const currentDigest = computeNodeInputDigest(targetGraph, node);
-      if (currentDigest !== run.inputDigest) continue;
+      const expectedBaseDigest = run.baseInputDigest ?? run.inputDigest;
+      if (currentDigest !== expectedBaseDigest) continue;
+
       if (node.activeRunId) {
         const existingActive = runById.get(node.activeRunId);
+        // Replay idempotency invariant (Codex First-Batch C):
+        // If activeRunId ALREADY points to the SAME (batchId, remoteJobId) with identical artifacts,
+        // DO NOT overwrite activeRunId or node.updatedAt (protects downstream inputDigests!).
+        if (
+          existingActive &&
+          existingActive.batchId === run.batchId &&
+          existingActive.remoteJobId === run.remoteJobId &&
+          existingActive.artifactIds.orig === run.artifactIds.orig &&
+          existingActive.artifactIds.enhanced === run.artifactIds.enhanced
+        ) {
+          continue;
+        }
         if (existingActive && existingActive.createdAt > run.createdAt) {
           continue; // Late old run stays in history only!
         }
       }
 
       node.activeRunId = run.runId;
-      if (run.previewUrls?.orig) node.previewUrl = run.previewUrls.orig;
-      // Codex truthfulness rule: if enhance failed (no enhanced artifactId), CLEAR stale enhancedPreviewUrl!
-      if (run.artifactIds.enhanced && run.previewUrls?.enhanced) {
-        node.enhancedPreviewUrl = run.previewUrls.enhanced;
+      if (run.op === "enhance") {
+        // Standalone enhance retry: preserve immutable original previewUrl; only attach enhanced result if succeeded!
+        if (!node.previewUrl && run.previewUrls?.orig) node.previewUrl = run.previewUrls.orig;
+        if (run.artifactIds.enhanced && run.previewUrls?.enhanced) {
+          node.enhancedPreviewUrl = run.previewUrls.enhanced;
+        } else {
+          node.enhancedPreviewUrl = undefined;
+        }
       } else {
-        node.enhancedPreviewUrl = undefined;
+        if (run.previewUrls?.orig) node.previewUrl = run.previewUrls.orig;
+        // Codex truthfulness rule: if enhance failed (no enhanced artifactId), CLEAR stale enhancedPreviewUrl!
+        if (run.artifactIds.enhanced && run.previewUrls?.enhanced) {
+          node.enhancedPreviewUrl = run.previewUrls.enhanced;
+        } else {
+          node.enhancedPreviewUrl = undefined;
+        }
       }
       node.updatedAt = now;
       linkedNodeCount += 1;
@@ -441,6 +480,8 @@ export const useStudioStore = create<StudioState>((set, get) => {
     lastCreatedBatchNodeIds: [],
     activeQuote: null,
     activeQuoteError: null,
+    activeEnhanceSpecs: null,
+    pendingQuoteGuard: null,
     activeExecutionIntentId: null,
     activeApproval: null,
     isSubmittingApproval: false,
@@ -521,6 +562,8 @@ export const useStudioStore = create<StudioState>((set, get) => {
         abTargetNodeId: null,
         activeQuote: null,
         activeQuoteError: null,
+        activeEnhanceSpecs: null,
+        pendingQuoteGuard: null,
         activeExecutionIntentId: null,
         activeApproval: null,
         isSubmittingApproval: false,
@@ -546,6 +589,8 @@ export const useStudioStore = create<StudioState>((set, get) => {
         abTargetNodeId: null,
         activeQuote: null,
         activeQuoteError: null,
+        activeEnhanceSpecs: null,
+        pendingQuoteGuard: null,
         activeExecutionIntentId: null,
         activeApproval: null,
         isSubmittingApproval: false,
@@ -1158,14 +1203,67 @@ export const useStudioStore = create<StudioState>((set, get) => {
       get().pushToast("info", "已撤销当前工程的上一次画布提案变更。");
     },
 
-    requestQuoteForNodes: async (nodeIds, forceNewIntent = false) => {
+    requestQuoteForNodes: async (nodeIds, forceNewIntent = false, enhanceSpecs) => {
       const { graph, tenantId } = get();
-      const qRes = await persistentGateway.createQuote({ graph, nodeIds, tenantId });
+      const uniqueIds = [...new Set(nodeIds)];
+      const nodeMap = new Map(graph.nodes.map((n) => [n.id, n]));
+
+      // Codex First-Batch A: Unified pending/unknown guard across ALL entry points (storyboard, canvas, batch, redo)!
+      const projectRuns = (await studioDb.runs.where("projectId").equals(graph.projectId).toArray()).filter(
+        (r) => r.tenantId === tenantId && (r.status === "unknown" || r.status === "submitting" || r.status === "running"),
+      );
+
+      const blockedNodes: Array<{ nodeId: string; nodeTitle: string; status: string }> = [];
+      const cleanNodeIds: string[] = [];
+
+      for (const nid of uniqueIds) {
+        const node = nodeMap.get(nid);
+        if (!node) continue;
+        const currDigest = computeNodeInputDigest(graph, node);
+        const conflict = projectRuns.find(
+          (r) =>
+            r.nodeId === nid &&
+            (r.status === "unknown" || (r.baseInputDigest ?? r.inputDigest) === currDigest),
+        );
+        if (conflict) {
+          blockedNodes.push({ nodeId: nid, nodeTitle: node.title, status: conflict.status });
+        } else {
+          cleanNodeIds.push(nid);
+        }
+      }
+
+      // If EVERY requested node is pending/unknown, block opening a new paid quote and route straight to recovery!
+      if (blockedNodes.length > 0 && cleanNodeIds.length === 0) {
+        set({
+          activeQuote: null,
+          activeExecutionIntentId: null,
+          activeEnhanceSpecs: null,
+          activeQuoteError: null,
+          pendingQuoteGuard: { blockedNodes },
+          openModal: "approval",
+        });
+        return;
+      }
+
+      const filteredSpecs = enhanceSpecs
+        ? Object.fromEntries(
+            Object.entries(enhanceSpecs).filter(([k]) => cleanNodeIds.includes(k)),
+          )
+        : undefined;
+
+      const qRes = await persistentGateway.createQuote({
+        graph,
+        nodeIds: cleanNodeIds,
+        tenantId,
+        enhanceSpecs: filteredSpecs && Object.keys(filteredSpecs).length > 0 ? filteredSpecs : undefined,
+      });
       if (!qRes.ok) {
         set({
           activeQuote: null,
           activeExecutionIntentId: null,
+          activeEnhanceSpecs: null,
           activeQuoteError: qRes.error.message,
+          pendingQuoteGuard: blockedNodes.length > 0 ? { blockedNodes } : null,
           openModal: "approval",
         });
         return;
@@ -1179,16 +1277,38 @@ export const useStudioStore = create<StudioState>((set, get) => {
       set({
         activeQuote: qRes.quote,
         activeExecutionIntentId: executionIntentId,
+        activeEnhanceSpecs: filteredSpecs && Object.keys(filteredSpecs).length > 0 ? filteredSpecs : null,
         activeQuoteError: null,
         activeApproval: null,
+        pendingQuoteGuard: blockedNodes.length > 0 ? { blockedNodes } : null,
         openModal: "approval",
+      });
+    },
+
+    requestStandaloneEnhanceQuote: async (nodeId, enhanceMode = "4k") => {
+      const { graph, runs } = get();
+      const node = graph.nodes.find((n) => n.id === nodeId && n.kind === "video");
+      if (!node) return;
+      const projectNodeRuns = runs.filter((r) => r.nodeId === nodeId && r.projectId === graph.projectId);
+      const activeRun = node.activeRunId
+        ? projectNodeRuns.find((r) => r.runId === node.activeRunId) ?? projectNodeRuns[0]
+        : projectNodeRuns[0];
+      const origId =
+        activeRun?.artifactIds.orig ??
+        projectNodeRuns.find((r) => Boolean(r.artifactIds.orig))?.artifactIds.orig;
+      if (!origId) {
+        get().pushToast("warning", "该镜头尚无已落盘原片，请先生成原片后再单独补精修。");
+        return;
+      }
+      await get().requestQuoteForNodes([nodeId], true, {
+        [nodeId]: { sourceArtifactId: origId, enhanceMode },
       });
     },
 
     confirmApprovalAndSubmit: async () => {
       // Codex P0 #2: Synchronous re-entrancy mutex BEFORE any await!
       if (syncSubmitLock) return;
-      const { activeQuote, activeExecutionIntentId, graph, tenantId, chaosMode } = get();
+      const { activeQuote, activeExecutionIntentId, activeEnhanceSpecs, graph, tenantId, chaosMode } = get();
       if (!activeQuote || !activeExecutionIntentId) return;
 
       syncSubmitLock = true;
@@ -1198,33 +1318,49 @@ export const useStudioStore = create<StudioState>((set, get) => {
       const capturedTenantId = tenantId;
       const now = Date.now();
       const idempotencyKey = `idem_${activeExecutionIntentId}_${capturedTenantId}`;
+      const nodeMap = new Map(graph.nodes.map((n) => [n.id, n]));
 
       try {
-        // 1. Persist local submitting intents BEFORE network submission (Codex P0 #1)
-        const pendingRows: StoredRunRow[] = activeQuote.items.map((item, idx) => ({
-          runId: `run_${activeExecutionIntentId}_${idx}_${now.toString(36)}`,
-          projectId: capturedProjectId,
-          nodeId: item.nodeId,
-          nodeAlias: item.nodeAlias,
-          op: item.op,
-          intentId: activeExecutionIntentId,
-          idempotencyKey,
-          tenantId: capturedTenantId,
-          inputDigest: item.inputDigest,
-          inputRevision: graph.contentRevision,
-          resolvedRoute: item.resolvedRoute,
-          resolvedModel: item.resolvedModel,
-          quotedWeightedMs: item.totalWeightedMs,
-          reservations: [],
-          status: "submitting",
-          progress: 8,
-          artifactIds: {},
-          createdAt: now,
-          updatedAt: now,
-        }));
+        // 1. Codex First-Batch C: Deterministic runId keyed by (tenant, project, executionIntentId, nodeId)
+        //    so two open tabs confirming the SAME intent upsert the EXACT SAME rows (NEVER 6 duplicates for 3 jobs!).
+        const pendingRows: StoredRunRow[] = [];
+        for (const item of activeQuote.items) {
+          const deterministicRunId = `run_${capturedTenantId}_${capturedProjectId}_${activeExecutionIntentId}_${item.nodeId}`;
+          const existing = await studioDb.runs.get(deterministicRunId);
+          // If another tab ALREADY completed this exact intent+node, keep its existing terminal state!
+          if (existing && (existing.status === "succeeded" || existing.status === "failed") && existing.batchId) {
+            pendingRows.push(existing);
+            continue;
+          }
+          const targetNode = nodeMap.get(item.nodeId);
+          const baseInputDigest = targetNode ? computeNodeInputDigest(graph, targetNode) : item.inputDigest;
+          pendingRows.push({
+            runId: deterministicRunId,
+            projectId: capturedProjectId,
+            nodeId: item.nodeId,
+            nodeAlias: item.nodeAlias,
+            op: item.op,
+            intentId: activeExecutionIntentId,
+            idempotencyKey,
+            tenantId: capturedTenantId,
+            inputDigest: item.inputDigest,
+            baseInputDigest,
+            sourceArtifactId: item.sourceArtifactId,
+            inputRevision: graph.contentRevision,
+            resolvedRoute: item.resolvedRoute,
+            resolvedModel: item.resolvedModel,
+            quotedWeightedMs: item.totalWeightedMs,
+            reservations: existing?.reservations ?? [],
+            status: existing?.status === "running" ? "running" : "submitting",
+            progress: existing?.status === "running" ? existing.progress : 8,
+            artifactIds: item.sourceArtifactId ? { orig: item.sourceArtifactId } : existing?.artifactIds ?? {},
+            createdAt: existing?.createdAt ?? now,
+            updatedAt: now,
+          });
+        }
         await studioDb.runs.bulkPut(pendingRows);
 
-        // 2. Single transactional Approve + Submit backed by navigator.locks + IndexedDB gateway state!
+        // 2. Single transactional Approve + Submit backed by navigator.locks + persistent gateway!
         const res = await persistentGateway.approveAndSubmitBatch({
           graph,
           quoteId: activeQuote.quoteId,
@@ -1233,6 +1369,7 @@ export const useStudioStore = create<StudioState>((set, get) => {
           executionIntentId: activeExecutionIntentId,
           idempotencyKey,
           nodeIds: activeQuote.items.map((i) => i.nodeId),
+          enhanceSpecs: activeEnhanceSpecs ?? undefined,
           chaosMode,
         });
 
@@ -1251,17 +1388,18 @@ export const useStudioStore = create<StudioState>((set, get) => {
             set({
               openModal: null,
               activeQuote: null,
+              activeEnhanceSpecs: null,
+              pendingQuoteGuard: null,
               activeApproval: null,
               activeExecutionIntentId: null,
             });
             get().pushToast(
               "warning",
-              "已模拟断网丢回执：受理记录已持久化在模拟网关，刷新页面后仍可按原键核对找回！",
+              "已模拟断网丢回执：受理记录已持久化，请点顶部「待核对」找回原单。",
             );
             return;
           }
 
-          // Authoritative rejection BEFORE reservation -> mark failed cleanly
           await studioDb.runs.bulkPut(
             pendingRows.map((r) => ({
               ...r,
@@ -1276,11 +1414,43 @@ export const useStudioStore = create<StudioState>((set, get) => {
           return;
         }
 
-        // 3. Persist accepted batchId, jobIds & upstreamIds immediately
+        // 3. Persist accepted batchId, jobIds & upstreamIds immediately (merging cleanly with any prior row for same job)
         const batch = res.batch;
-        const acceptedRows: StoredRunRow[] = pendingRows.map((row) => {
+        const existingProjectRuns = await studioDb.runs
+          .where("projectId")
+          .equals(capturedProjectId)
+          .toArray();
+        const acceptedRows: StoredRunRow[] = [];
+
+        for (const row of pendingRows) {
           const matched = batch.jobs.find((j) => j.nodeId === row.nodeId);
-          return {
+          // Merge by (batchId, remoteJobId) if another local row already holds this exact remote job
+          const canonicalPrior = matched
+            ? existingProjectRuns.find(
+                (r) =>
+                  r.tenantId === capturedTenantId &&
+                  r.batchId === batch.batchId &&
+                  r.remoteJobId === matched.jobId &&
+                  r.runId !== row.runId,
+              )
+            : undefined;
+          if (canonicalPrior) {
+            await studioDb.runs.delete(row.runId);
+            acceptedRows.push({
+              ...canonicalPrior,
+              status:
+                matched?.status === "succeeded" || matched?.status === "failed"
+                  ? matched.status
+                  : canonicalPrior.status,
+              reservations: matched?.reservations ?? canonicalPrior.reservations,
+              artifactIds: matched?.artifactIds ?? canonicalPrior.artifactIds,
+              previewUrls: matched?.previewUrls ?? canonicalPrior.previewUrls,
+              error: matched?.error,
+              updatedAt: Date.now(),
+            });
+            continue;
+          }
+          acceptedRows.push({
             ...row,
             approvalId: res.approval.approvalId,
             batchId: batch.batchId,
@@ -1289,17 +1459,20 @@ export const useStudioStore = create<StudioState>((set, get) => {
             reservations: matched?.reservations ?? [],
             status: matched?.status === "succeeded" || matched?.status === "failed" ? matched.status : "running",
             progress: matched?.status === "succeeded" ? 100 : 45,
-            artifactIds: matched?.artifactIds ?? {},
+            artifactIds: matched?.artifactIds ?? row.artifactIds,
             previewUrls: matched?.previewUrls,
             error: matched?.error,
             updatedAt: Date.now(),
-          };
-        });
+          });
+        }
+
         await studioDb.runs.bulkPut(acceptedRows);
         await get().refreshGatewayAndRuns();
         set({
           openModal: null,
           activeQuote: null,
+          activeEnhanceSpecs: null,
+          pendingQuoteGuard: null,
           activeApproval: null,
           activeExecutionIntentId: null,
         });
@@ -1342,15 +1515,29 @@ export const useStudioStore = create<StudioState>((set, get) => {
       let recoveredCompleted = 0;
       let recoveredRunning = 0;
       let confirmedNotAccepted = 0;
+      let queryFailedCount = 0;
 
       for (const groupRows of groups.values()) {
         const first = groupRows[0]!;
-        // Pure query-only lookup (NEVER calls completeBatch!)
         const resolved = await persistentGateway.resolveByIdempotency({
           tenantId,
           op: "batch",
           idempotencyKey: first.idempotencyKey,
         });
+
+        // Codex First-Batch A: Query failure MUST keep `unknown` and NEVER claim "未扣费"!
+        if (!resolved.ok) {
+          queryFailedCount += 1;
+          await studioDb.runs.bulkPut(
+            groupRows.map((r) => ({
+              ...r,
+              status: "unknown",
+              error: `核对请求失败，状态仍未知（切勿换键重发）：${resolved.error}`,
+              updatedAt: Date.now(),
+            })),
+          );
+          continue;
+        }
 
         if (!resolved.found) {
           confirmedNotAccepted += 1;
@@ -1359,7 +1546,7 @@ export const useStudioStore = create<StudioState>((set, get) => {
               ...r,
               status: "failed",
               progress: 0,
-              error: "经持久化模拟网关核对，该幂等键确未被受理、未发生预占。",
+              error: "经网关权威核对，该幂等键确未被受理、未发生预占。",
               updatedAt: Date.now(),
             })),
           );
@@ -1391,7 +1578,6 @@ export const useStudioStore = create<StudioState>((set, get) => {
         }
 
         recoveredCompleted += 1;
-        // Uses EXACT SAME shared result writer as normal completion!
         await applyBatchOutcomesToProject({
           tenantId,
           projectId: first.projectId,
@@ -1400,9 +1586,12 @@ export const useStudioStore = create<StudioState>((set, get) => {
         });
       }
 
+      set({ pendingQuoteGuard: null });
       await get().refreshGatewayAndRuns();
 
-      if (recoveredCompleted > 0) {
+      if (queryFailedCount > 0) {
+        get().pushToast("error", `有 ${queryFailedCount} 笔核对请求失败，状态保持待核对，请稍后重试。`);
+      } else if (recoveredCompleted > 0) {
         get().pushToast(
           "success",
           `核对完成：已找回 ${recoveredCompleted} 笔已受理批次并同步节点输出，零重复扣费。`,

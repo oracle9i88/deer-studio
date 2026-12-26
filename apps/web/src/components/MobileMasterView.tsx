@@ -9,7 +9,7 @@ import { DirectorSidebar } from "./DirectorSidebar";
  * and master merge controls upfront, with the ledger/debug drawer cleanly accessible as a sub-tab.
  */
 export const MobileMasterView: React.FC = () => {
-  const { graph, updateNodeConfig, requestQuoteForNodes, openABCompare } = useStudioStore();
+  const { graph, runs, updateNodeConfig, requestQuoteForNodes, openABCompare } = useStudioStore();
   const [subTab, setSubTab] = useState<"enhance" | "ledger">("enhance");
 
   const master = graph.nodes.find((n) => n.kind === "master");
@@ -92,26 +92,47 @@ export const MobileMasterView: React.FC = () => {
 
           <div className="space-y-2.5">
             <h3 className="text-[14px] font-semibold text-[#f1f4f2]">单段视频原片与精修对比</h3>
-            {videoNodes.map((v) => (
-              <div
-                key={v.id}
-                className="p-3 rounded-lg bg-[#121715] border border-[#242f2a] flex items-center justify-between gap-3"
-              >
-                <div className="min-w-0">
-                  <div className="text-[14px] font-medium text-[#f1f4f2] truncate">{v.title}</div>
-                  <div className="text-[12px] text-[#98a8a0]">
-                    {v.enhancedPreviewUrl ? "具备精修对比预览" : "仅含原片预览"}
-                  </div>
-                </div>
-                <button
-                  type="button"
-                  onClick={() => openABCompare(v.id)}
-                  className="px-3 py-1.5 rounded-md bg-[#19201d] border border-[#34433c] text-[13px] text-[#f1f4f2] shrink-0 cursor-pointer"
+            {videoNodes.map((v) => {
+              const run = v.activeRunId
+                ? runs.find((r) => r.runId === v.activeRunId)
+                : runs.find((r) => r.nodeId === v.id && r.projectId === graph.projectId);
+              const hasEnhRsv = Boolean(
+                run && (run.op === "enhance" || run.reservations.some((r) => r.feeKind === "enhance")),
+              );
+              const enhFailed = Boolean(
+                hasEnhRsv &&
+                  run?.artifactIds.orig &&
+                  !run?.artifactIds.enhanced &&
+                  (run.reservations.some((r) => r.feeKind === "enhance" && r.phase === "released") ||
+                    run.error?.includes("精修")),
+              );
+              const statusDesc =
+                run?.artifactIds.enhanced || v.enhancedPreviewUrl
+                  ? "已完成原片 + 精修双产物"
+                  : enhFailed
+                    ? "原片已保留，精修失败（可单独重试）"
+                    : run?.artifactIds.orig
+                      ? "未开启精修（当前仅原片）"
+                      : "未生成（可查看示例）";
+              return (
+                <div
+                  key={v.id}
+                  className="p-3 rounded-lg bg-[#121715] border border-[#242f2a] flex items-center justify-between gap-3"
                 >
-                  打开对比
-                </button>
-              </div>
-            ))}
+                  <div className="min-w-0">
+                    <div className="text-[14px] font-medium text-[#f1f4f2] truncate">{v.title}</div>
+                    <div className="text-[12px] text-[#98a8a0]">{statusDesc}</div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => openABCompare(v.id)}
+                    className="px-3 py-1.5 rounded-md bg-[#19201d] border border-[#34433c] text-[13px] text-[#f1f4f2] shrink-0 cursor-pointer"
+                  >
+                    打开对比
+                  </button>
+                </div>
+              );
+            })}
           </div>
         </div>
       )}
