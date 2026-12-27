@@ -9,12 +9,15 @@ import {
 import { useStudioStore } from "@/store/useStudioStore";
 import { ABComparatorModal } from "./components/ABComparatorModal";
 import { AboutBetaModal } from "./components/AboutBetaModal";
+import { AgentHubView } from "./components/AgentHubView";
+import { AgentImportModal } from "./components/AgentImportModal";
 import { ApprovalModal } from "./components/ApprovalModal";
 import { DirectorSidebar } from "./components/DirectorSidebar";
 import { EngineConfigModal } from "./components/EngineConfigModal";
 import { ExportImportModal } from "./components/ExportImportModal";
 import { FeedbackModal } from "./components/FeedbackModal";
 import { MobileBottomNav } from "./components/MobileBottomNav";
+import { MobileHomeView } from "./components/MobileHomeView";
 import { MobileMasterView } from "./components/MobileMasterView";
 import { StoryboardPlayerModal } from "./components/StoryboardPlayerModal";
 import { StoryboardView } from "./components/StoryboardView";
@@ -71,9 +74,10 @@ export const App: React.FC = () => {
           state.setMobileInspectorOpen(false);
           return;
         }
-        // 3. Return from secondary tab back to default Storyboard tab
-        if (state.mobileTab !== "storyboard") {
-          state.setMobileTab("storyboard");
+        // 3. Return from secondary tab back to default Home (Customer Beta) or Storyboard tab
+        const rootTab = isCustomerBetaMode() ? "home" : "storyboard";
+        if (state.mobileTab !== rootTab) {
+          state.setMobileTab(rootTab);
           return;
         }
         // 4. Double-back confirmation to prevent accidental exit during editing
@@ -120,11 +124,16 @@ export const App: React.FC = () => {
         </div>
       </main>
 
-      {/* Mobile Portrait 4-Tab Workspace (< md) */}
+      {/* Mobile Portrait 5-Tab Workspace (< md) */}
       <main className="flex md:hidden flex-1 min-h-0 overflow-hidden">
-        {mobileTab === "director" && (
+        {mobileTab === "home" && (
           <div className="w-full h-full">
-            <DirectorSidebar forcedTab="director" />
+            <MobileHomeView />
+          </div>
+        )}
+        {mobileTab === "agents" && (
+          <div className="w-full h-full">
+            <AgentHubView />
           </div>
         )}
         {mobileTab === "storyboard" && (
@@ -215,6 +224,7 @@ export const App: React.FC = () => {
         onEditShot={(nodeId) => openNodeEditor(nodeId)}
       />
       <ExportImportModal />
+      <AgentImportModal />
       <FeedbackModal />
 
       {/* Non-Overlapping Toast Banner (bottom-anchored on BOTH mobile & desktop so it NEVER covers TopBar!) */}

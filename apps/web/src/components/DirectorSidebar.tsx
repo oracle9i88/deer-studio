@@ -1,4 +1,4 @@
-import React, { useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import {
   CAMERA_APERTURES,
   CAMERA_BODIES,
@@ -21,8 +21,11 @@ import {
 import {
   AlertTriangle,
   Archive,
+  Bot,
   Check,
   Columns2,
+  Download,
+  Film,
   Play,
   RefreshCw,
   Send,
@@ -30,6 +33,7 @@ import {
   Trash2,
   Undo2,
 } from "lucide-react";
+import { getAllAgents, resolveAgentById } from "@/lib/agentStore";
 import { isCustomerBetaMode } from "@/lib/appMode";
 import { useStudioStore } from "@/store/useStudioStore";
 
@@ -44,6 +48,11 @@ export const DirectorSidebar: React.FC<{ forcedTab?: "director" | "inspector" | 
     selectedNodeId,
     rightTab,
     setRightTab,
+    setMobileTab,
+    setAgentSubTab,
+    customAgents,
+    activeAgentId,
+    setActiveAgent,
     messages,
     sendDirectorPrompt,
     applyProposal,
@@ -60,10 +69,19 @@ export const DirectorSidebar: React.FC<{ forcedTab?: "director" | "inspector" | 
   } = useStudioStore();
 
   const [input, setInput] = useState("");
+  const messagesEndRef = useRef<HTMLDivElement | null>(null);
   const customerBeta = isCustomerBetaMode();
   const rawTab = forcedTab ?? rightTab;
   const tab = customerBeta && rawTab === "ledger" ? "director" : rawTab;
   const selectedNode = graph.nodes.find((n) => n.id === selectedNodeId) ?? null;
+  const allAgents = getAllAgents(customAgents);
+  const activeAgent = resolveAgentById(customAgents, activeAgentId);
+
+  useEffect(() => {
+    if (tab === "director") {
+      messagesEndRef.current?.scrollIntoView({ behavior: "smooth", block: "end" });
+    }
+  }, [messages.length, tab]);
 
   const handleSend = (e: React.FormEvent) => {
     e.preventDefault();
@@ -106,10 +124,40 @@ export const DirectorSidebar: React.FC<{ forcedTab?: "director" | "inspector" | 
         </div>
       )}
 
-      {/* TAB 1: DIRECTOR COPILOT */}
+      {/* TAB 1: DIRECTOR COPILOT (Driven by Active Super Agent!) */}
       {tab === "director" && (
         <div className="flex-1 min-h-0 flex flex-col">
-          <div className="flex-1 overflow-y-auto p-4 space-y-3">
+          {/* Active Super Agent Strip (Desktop + Mobile Chat) */}
+          <div className="shrink-0 px-3 py-2 border-b border-[#1f2924] bg-[#0e1311] flex items-center justify-between gap-2">
+            <div className="flex items-center gap-1.5 min-w-0 flex-1">
+              <Bot className="w-4 h-4 text-[#df9e42] shrink-0" />
+              <select
+                aria-label="选择当前导演智能体"
+                value={activeAgent.id}
+                onChange={(e) => setActiveAgent(e.target.value)}
+                className="flex-1 min-w-0 bg-[#151d19] border border-[#28352f] rounded-md px-2 py-1 text-[12px] font-medium text-[#f1f4f2] focus:outline-none focus:border-[#df9e42] cursor-pointer"
+              >
+                {allAgents.map((a) => (
+                  <option key={a.id} value={a.id}>
+                    {a.sourceChannel !== "builtin" ? `[导入] ${a.name}` : a.name} ({a.defaults.ratio})
+                  </option>
+                ))}
+              </select>
+            </div>
+            {!forcedTab && (
+              <button
+                type="button"
+                onClick={() => setOpenModal("agent-import")}
+                title="导入外部智能体或自建"
+                className="flex items-center gap-1 px-2 py-1 rounded-md bg-[#1c1811] border border-[#44341b] text-[12px] text-[#df9e42] hover:border-[#df9e42] shrink-0 cursor-pointer"
+              >
+                <Download className="w-3.5 h-3.5" />
+                <span>导入</span>
+              </button>
+            )}
+          </div>
+
+          <div className="flex-1 overflow-y-auto p-3.5 space-y-3">
             {canUndoCurrentProject && (
               <div className="flex items-center justify-between gap-2 px-3 py-2 rounded-md bg-[#19201d] border border-[#242f2a] text-[13px]">
                 <span className="text-[#c5d0ca]">已应用当前工程的画布提案</span>
@@ -133,19 +181,25 @@ export const DirectorSidebar: React.FC<{ forcedTab?: "director" | "inspector" | 
                     : "bg-[#141a17] border border-[#242f2a] text-[#d5ded9]"
                 }`}
               >
+                {m.agentName && (
+                  <div className="text-[11px] font-medium text-[#df9e42] mb-1">
+                    {m.role === "user" ? `发给「${m.agentName}」` : `来自「${m.agentName}」`}
+                  </div>
+                )}
                 <p>{m.text}</p>
                 {m.proposal && (
                   <div className="mt-3 pt-2.5 border-t border-[#242f2a] space-y-2">
                     <div className="text-[13px] font-medium text-[#df9e42]">
-                      plan_canvas 候选变更（基线 r{m.proposal.plan.baseRevision}
-                      {m.proposal.repairedOnce ? " · 经单次修复" : ""}，仅改结构不扣费）
+                      {customerBeta
+                        ? `分镜结构提案（仅改结构，不扣费）`
+                        : `plan_canvas 候选变更（基线 r${m.proposal.plan.baseRevision}${m.proposal.repairedOnce ? " · 经单次修复" : ""}，仅改结构不扣费）`}
                     </div>
                     <ul className="space-y-1 text-[13px] text-[#98a8a0]">
                       {m.proposal.summaryLines.map((line, i) => (
                         <li key={i}>· {line}</li>
                       ))}
                     </ul>
-                    <div className="flex items-center gap-2 pt-1">
+                    <div className="flex flex-wrap items-center gap-2 pt-1">
                       <button
                         type="button"
                         disabled={m.proposal.applied}
@@ -157,29 +211,39 @@ export const DirectorSidebar: React.FC<{ forcedTab?: "director" | "inspector" | 
                         }`}
                       >
                         <Check className="w-3.5 h-3.5" />
-                        <span>{m.proposal.applied ? "已应用到画布" : "应用提案到画布"}</span>
+                        <span>{m.proposal.applied ? "已应用到工程" : "应用提案到画布"}</span>
                       </button>
+                      {m.proposal.applied && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setAgentSubTab("hub");
+                            setMobileTab("storyboard");
+                          }}
+                          className="md:hidden flex items-center gap-1 px-3 py-1.5 rounded-md bg-[#18211d] border border-[#2e3e37] text-[13px] text-[#f1f4f2] font-medium cursor-pointer"
+                        >
+                          <Film className="w-3.5 h-3.5 text-[#df9e42]" />
+                          <span>去分镜查看</span>
+                        </button>
+                      )}
                     </div>
                   </div>
                 )}
               </div>
             ))}
+            <div ref={messagesEndRef} />
           </div>
 
           <div className="shrink-0 border-t border-[#242f2a] p-3 space-y-2 bg-[#0e1210]">
-            <div className="flex flex-wrap gap-1.5">
-              {[
-                { label: "音乐 MV 宫格", prompt: "请规划赛博雨夜音乐 MV 5秒卡点定妆宫格" },
-                { label: "短剧三视图", prompt: "请规划古风短剧女主单角色三视图与首镜精准接线" },
-                { label: "新增首帧镜头", prompt: "雪夜壁炉旁小驯鹿摇铃特写镜头" },
-              ].map((tpl) => (
+            <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar pb-0.5">
+              {activeAgent.quickStarters.map((starter, idx) => (
                 <button
-                  key={tpl.label}
+                  key={idx}
                   type="button"
-                  onClick={() => sendDirectorPrompt(tpl.prompt)}
-                  className="px-2.5 py-1 rounded-md bg-[#161d1a] border border-[#242f2a] hover:border-[#34433c] text-[13px] text-[#c5d0ca] cursor-pointer"
+                  onClick={() => sendDirectorPrompt(starter)}
+                  className="shrink-0 max-w-[240px] truncate px-2.5 py-1 rounded-md bg-[#161d1a] border border-[#242f2a] hover:border-[#34433c] text-[12px] text-[#c5d0ca] cursor-pointer"
                 >
-                  {tpl.label}
+                  {starter}
                 </button>
               ))}
             </div>
@@ -188,7 +252,7 @@ export const DirectorSidebar: React.FC<{ forcedTab?: "director" | "inspector" | 
                 type="text"
                 value={input}
                 onChange={(e) => setInput(e.target.value)}
-                placeholder="输入分镜想法，由导演生成结构提案…"
+                placeholder={activeAgent.inputPlaceholder}
                 className="flex-1 min-w-0 rounded-md bg-[#161d1a] border border-[#242f2a] px-3 py-2 text-[14px] text-[#f1f4f2] placeholder:text-[#6f7f77] focus:outline-none focus:border-[#df9e42]"
               />
               <button

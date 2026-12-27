@@ -23,6 +23,7 @@ export const TopBar: React.FC = () => {
     projects,
     viewMode,
     setViewMode,
+    setMobileTab,
     usage,
     runs,
     setOpenModal,
@@ -47,9 +48,14 @@ export const TopBar: React.FC = () => {
   return (
     <div className="shrink-0 pt-[env(safe-area-inset-top)] bg-[#101513]">
       <header className="h-[52px] border-b border-[#242f2a] bg-[#101513] px-2.5 sm:px-4 flex items-center justify-between gap-1.5 sm:gap-2">
-        {/* Left: Compact Brand (logo-only on <420px to guarantee zero overlap at 360px) + Project Menu */}
+        {/* Left: Compact Brand (logo-only on <420px; tapping logo on mobile returns to Home!) + Project Menu */}
         <div className="flex items-center gap-2 min-w-0">
-          <div className="flex items-center gap-2 shrink-0">
+          <button
+            type="button"
+            onClick={() => setMobileTab("home")}
+            aria-label="返回首页工作台"
+            className="flex items-center gap-2 shrink-0 cursor-pointer text-left"
+          >
             <DeerLogo size={26} />
             <div className="hidden min-[420px]:flex items-baseline gap-2">
               <span className="text-[16px] font-semibold tracking-[-0.02em] text-[#f1f4f2] whitespace-nowrap">
@@ -59,7 +65,7 @@ export const TopBar: React.FC = () => {
                 {BRAND.subtitle}
               </span>
             </div>
-          </div>
+          </button>
 
           <div className="h-4 w-px bg-[#242f2a] shrink-0" aria-hidden="true" />
 

@@ -85,10 +85,12 @@ export function formatFeedbackShareText(params: {
   context: FeedbackContextSnapshot;
 }): string {
   const p = buildSanitizedFeedbackPayload(params);
+  // Replace dots with middots in human-readable share text so WeChat doesn't turn package IDs into clickable URLs
+  const safeDisplayAppId = p.appId.replace(/\./g, "·");
   const lines = [
     `【${p.app} 试用反馈】`,
     `版本：${p.version} (build ${p.build})`,
-    `端与包名：${p.platform} · ${p.appId}`,
+    `端与包名：${p.platform} · ${safeDisplayAppId}`,
     `所在页面：${p.page}${p.selectedNode ? ` / ${p.selectedNode}` : ""}`,
   ];
   if (p.tags.length > 0) {

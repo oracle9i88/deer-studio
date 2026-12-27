@@ -20,7 +20,8 @@ import {
 import { useStudioStore } from "@/store/useStudioStore";
 
 const TAB_LABELS: Record<string, string> = {
-  director: "导演提案",
+  home: "首页工作台",
+  agents: "超级智能体",
   storyboard: "分镜流",
   canvas: "无限画布",
   master: "精修与导出",

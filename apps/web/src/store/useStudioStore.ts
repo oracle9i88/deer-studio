@@ -1,5 +1,8 @@
 import { create } from "zustand";
 import {
+  BUILTIN_AGENT_IDS,
+  BUILTIN_AGENT_PACKS,
+  buildAgentPlanPayload,
   buildExpandGridPlan,
   buildVideoSeriesPlan,
   computeNodeInputDigest,
@@ -13,6 +16,7 @@ import {
   validateAndApplyPlanOps,
   validatePlanWithSingleRepair,
   type AcceptedBatch,
+  type AgentPack,
   type ApprovalRecord,
   type CanvasGraph,
   type CanvasNode,
@@ -27,12 +31,21 @@ import {
   type TimelineClip,
 } from "@deer-studio/core";
 import {
+  getAllAgents,
+  loadActiveAgentId,
+  loadCustomAgents,
+  resolveAgentById,
+  saveActiveAgentId,
+  saveCustomAgents,
+} from "@/lib/agentStore";
+import { isCustomerBetaMode } from "@/lib/appMode";
+import {
   collectProjectAssetPayloads,
   importProjectAndAssetsAtomically,
   resolveRenderableUrl,
   revokeAllSessionAssetUrls,
 } from "@/lib/assetStore";
-import { studioDb, type StoredRunRow } from "@/lib/db";
+import { studioDb, type StoredProjectRow, type StoredRunRow } from "@/lib/db";
 import {
   detectGatewayTransport,
   getActiveLedgerInfo,
@@ -57,12 +70,21 @@ import {
 } from "@/lib/timelineClips";
 
 export type ViewMode = "storyboard" | "canvas";
-export type MobileTab = "director" | "storyboard" | "canvas" | "master";
+export type MobileTab = "home" | "agents" | "storyboard" | "canvas" | "master";
+
+export interface ProjectSummaryItem {
+  projectId: string;
+  title: string;
+  updatedAt: number;
+  shotCount: number;
+  coverUrl?: string;
+}
 
 export interface DirectorMessage {
   id: string;
   role: "user" | "assistant" | "system";
   text: string;
+  agentName?: string;
   at: number;
   proposal?: {
     plan: PlanCanvasPayload;
@@ -108,15 +130,29 @@ export interface StudioState {
   // Navigation & UI state
   viewMode: ViewMode;
   mobileTab: MobileTab;
+  agentSubTab: "hub" | "chat";
   selectedNodeId: string | null;
   rightTab: "director" | "inspector" | "ledger";
-  openModal: null | "engine" | "approval" | "ab" | "export" | "feedback" | "about-beta" | "player";
+  openModal:
+    | null
+    | "engine"
+    | "approval"
+    | "ab"
+    | "export"
+    | "feedback"
+    | "about-beta"
+    | "player"
+    | "agent-import";
   mobileInspectorOpen: boolean;
   abTargetNodeId: string | null;
   abIsDemoFallback: boolean;
 
+  // Super Agent Packs (built-in + externally imported declarative agents, persisted per tenant)
+  customAgents: AgentPack[];
+  activeAgentId: string;
+
   // Active workspace (strictly partitioned by tenantId & projectId)
-  projects: Array<{ projectId: string; title: string; updatedAt: number }>;
+  projects: ProjectSummaryItem[];
   graph: CanvasGraph;
   /** Resolved ObjectURLs for offline IndexedDB assets in the current graph. */
   resolvedAssetUrls: Record<string, string>;
@@ -162,6 +198,7 @@ export interface StudioState {
   // Navigation
   setViewMode: (mode: ViewMode) => void;
   setMobileTab: (tab: MobileTab) => void;
+  setAgentSubTab: (tab: "hub" | "chat") => void;
   selectNode: (nodeId: string | null) => void;
   setRightTab: (tab: "director" | "inspector" | "ledger") => void;
   setOpenModal: (modal: StudioState["openModal"]) => void;
@@ -171,6 +208,19 @@ export interface StudioState {
   setChaosMode: (mode: ChaosMode) => void;
   pushToast: (tone: ToastNotice["tone"], text: string) => void;
   clearToast: () => void;
+
+  // Super Agent Packs (select, import from external sources, delete custom)
+  setActiveAgent: (agentId: string) => void;
+  importCustomAgents: (agents: AgentPack[]) => Promise<number>;
+  deleteCustomAgent: (agentId: string) => Promise<void>;
+  runAgentPrompt: (
+    prompt: string,
+    options?: {
+      agentId?: string;
+      navigateToChat?: boolean;
+      simulateRepairCase?: "ok_after_repair" | "fail_after_repair";
+    },
+  ) => void;
 
   // Project management (explicit Blank vs Demo Clone!)
   createBlankProject: (title?: string) => Promise<void>;
@@ -239,13 +289,32 @@ function clearPollTimers() {
   pollTimers.clear();
 }
 
+function mapProjectSummaries(rows: StoredProjectRow[]): ProjectSummaryItem[] {
+  return rows.map((r) => {
+    const videoNodes = r.graph.nodes.filter((n) => n.kind === "video");
+    const cover =
+      videoNodes.find((n) => n.previewUrl && !n.previewUrl.startsWith("asset://"))?.previewUrl ??
+      r.graph.nodes.find((n) => n.previewUrl && !n.previewUrl.startsWith("asset://"))?.previewUrl;
+    return {
+      projectId: r.projectId,
+      title: r.title,
+      updatedAt: r.updatedAt,
+      shotCount: videoNodes.length,
+      coverUrl: cover,
+    };
+  });
+}
+
 function makeDefaultMessages(title: string): DirectorMessage[] {
+  const customerBeta = isCustomerBetaMode();
   return [
     {
       id: `msg_welcome_${Date.now()}`,
       role: "assistant",
       at: Date.now(),
-      text: `当前工程「${title}」。您可以直接微调分镜、编辑摄影机参数或发起导演结构提案；所有模拟算力执行均需经过服务端询价与一次性审批。`,
+      text: customerBeta
+        ? `当前工程「${title}」。选择任意内置或外部导入的智能体，输入一句想法即可生成分镜结构提案；确认应用后可在分镜与画布中微调并连播预览（当前体验版不扣费）。`
+        : `当前工程「${title}」。您可以选择内置或外部导入的智能体发起结构提案，所有模拟算力执行均需经过服务端询价与一次性审批。`,
     },
   ];
 }
@@ -556,13 +625,17 @@ export const useStudioStore = create<StudioState>((set, get) => {
     llmVerified: false,
 
     viewMode: "storyboard",
-    mobileTab: "storyboard",
+    mobileTab: isCustomerBetaMode() ? "home" : "storyboard",
+    agentSubTab: "hub",
     selectedNodeId: null,
     rightTab: "director",
     openModal: null,
     mobileInspectorOpen: false,
     abTargetNodeId: null,
     abIsDemoFallback: false,
+
+    customAgents: [],
+    activeAgentId: BUILTIN_AGENT_PACKS[0]!.id,
 
     projects: [],
     graph: createDemoClayStoryboard(Date.now(), "alpha"),
@@ -635,20 +708,25 @@ export const useStudioStore = create<StudioState>((set, get) => {
         activeGraph = rows[0]!.graph;
       }
       const allRows = await studioDb.projects.where("tenantId").equals(tenantId).reverse().sortBy("updatedAt");
-      const [usageRes, ledgerRes, allRuns, resolvedAssetUrls] = await Promise.all([
+      const [usageRes, ledgerRes, allRuns, resolvedAssetUrls, customAgents, savedAgentId] = await Promise.all([
         studioGateway.getTenantUsage(tenantId),
         studioGateway.getLedger(tenantId),
         studioDb.runs.where("tenantId").equals(tenantId).reverse().sortBy("createdAt"),
         resolveGraphAssetUrls(tenantId, activeGraph),
+        loadCustomAgents(tenantId),
+        loadActiveAgentId(tenantId),
       ]);
       const updatedInfo = getActiveLedgerInfo();
+      const resolvedActiveAgent = resolveAgentById(customAgents, savedAgentId);
 
       set({
         backendMode: updatedInfo.mode,
         ledgerInfo: updatedInfo,
-        projects: allRows.map((r) => ({ projectId: r.projectId, title: r.title, updatedAt: r.updatedAt })),
+        projects: mapProjectSummaries(allRows),
         graph: activeGraph,
         resolvedAssetUrls,
+        customAgents,
+        activeAgentId: resolvedActiveAgent.id,
         runs: refreshRunStaleness(activeGraph, allRuns),
         usage: usageRes.usage ?? defaultUsage(tenantId),
         usageStaleAt: usageRes.stale ? usageRes.cachedAt : null,
@@ -737,6 +815,43 @@ export const useStudioStore = create<StudioState>((set, get) => {
 
     setViewMode: (mode) => set({ viewMode: mode }),
     setMobileTab: (tab) => set({ mobileTab: tab }),
+    setAgentSubTab: (tab) => set({ agentSubTab: tab }),
+    setActiveAgent: (agentId) => {
+      const { customAgents, tenantId } = get();
+      const resolved = resolveAgentById(customAgents, agentId);
+      set({ activeAgentId: resolved.id });
+      void saveActiveAgentId(tenantId, resolved.id);
+    },
+    importCustomAgents: async (incoming) => {
+      const { tenantId, customAgents } = get();
+      const filtered = incoming.filter((a) => !BUILTIN_AGENT_IDS.has(a.id));
+      if (filtered.length === 0) return 0;
+      const byId = new Map<string, AgentPack>();
+      for (const a of filtered) byId.set(a.id, a);
+      for (const a of customAgents) {
+        if (!byId.has(a.id)) byId.set(a.id, a);
+      }
+      const nextList = [...byId.values()].slice(0, 50);
+      await saveCustomAgents(tenantId, nextList);
+      const firstId = filtered[0]!.id;
+      await saveActiveAgentId(tenantId, firstId);
+      set({ customAgents: nextList, activeAgentId: firstId });
+      return filtered.length;
+    },
+    deleteCustomAgent: async (agentId) => {
+      if (BUILTIN_AGENT_IDS.has(agentId)) return;
+      const { tenantId, customAgents, activeAgentId } = get();
+      const target = customAgents.find((a) => a.id === agentId);
+      const nextList = customAgents.filter((a) => a.id !== agentId);
+      await saveCustomAgents(tenantId, nextList);
+      const nextActive =
+        activeAgentId === agentId ? getAllAgents(nextList)[0]!.id : activeAgentId;
+      await saveActiveAgentId(tenantId, nextActive);
+      set({ customAgents: nextList, activeAgentId: nextActive });
+      if (target) {
+        get().pushToast("info", `已删除自定义智能体「${target.name}」。`);
+      }
+    },
     selectNode: (nodeId) =>
       set((s) => ({
         selectedNodeId: nodeId,
@@ -777,7 +892,7 @@ export const useStudioStore = create<StudioState>((set, get) => {
       set({
         graph: g,
         resolvedAssetUrls: {},
-        projects: allRows.map((r) => ({ projectId: r.projectId, title: r.title, updatedAt: r.updatedAt })),
+        projects: mapProjectSummaries(allRows),
         selectedNodeId: g.nodes[0]?.id ?? null,
         activeQuote: null,
         activeQuoteError: null,
@@ -803,7 +918,7 @@ export const useStudioStore = create<StudioState>((set, get) => {
       set({
         graph: g,
         resolvedAssetUrls,
-        projects: allRows.map((r) => ({ projectId: r.projectId, title: r.title, updatedAt: r.updatedAt })),
+        projects: mapProjectSummaries(allRows),
         selectedNodeId: g.nodes.find((n) => n.kind === "video")?.id ?? g.nodes[0]?.id ?? null,
         activeQuote: null,
         activeQuoteError: null,
@@ -1377,13 +1492,25 @@ export const useStudioStore = create<StudioState>((set, get) => {
       });
     },
 
-    sendDirectorPrompt: (prompt, simulateRepairCase) => {
+    runAgentPrompt: (prompt, options) => {
       const text = prompt.trim();
       if (!text) return;
-      const { graph, messages } = get();
+      const { graph, messages, customAgents, activeAgentId, tenantId } = get();
+      const agent = resolveAgentById(customAgents, options?.agentId ?? activeAgentId);
+      if (agent.id !== activeAgentId) {
+        void saveActiveAgentId(tenantId, agent.id);
+      }
       const now = Date.now();
-      const userMsg: DirectorMessage = { id: `u_${now}`, role: "user", text, at: now };
+      const userMsg: DirectorMessage = {
+        id: `u_${now}`,
+        role: "user",
+        text,
+        agentName: agent.name,
+        at: now,
+      };
       const suffix = now.toString(36).slice(-4);
+      const simulateRepairCase = options?.simulateRepairCase;
+      const customerBeta = isCustomerBetaMode();
 
       let initialPayload: unknown;
       let repairFn: (issues: Array<{ index: number; field: string; reason: string }>) => unknown = () => initialPayload;
@@ -1428,89 +1555,11 @@ export const useStudioStore = create<StudioState>((set, get) => {
           simulateRepairCase === "ok_after_repair"
             ? "首次提案存在端口错配，已触发单次自动修复并通过 Zod 校验（仅修改结构，不扣费）。"
             : "";
-      } else if (text.includes("MV") || text.includes("音乐")) {
-        initialPayload = {
-          baseRevision: graph.contentRevision,
-          ops: [
-            {
-              op: "create",
-              alias: `mv_cam_${suffix}`,
-              kind: "camera",
-              title: "MV 霓虹跟拍机位",
-              stage: "style",
-              prompt: "anamorphic flare, 35mm tracking shot",
-            },
-            {
-              op: "create",
-              alias: `mv_grid_${suffix}`,
-              kind: "image",
-              title: "MV 2×2 风格锁定宫格",
-              stage: "grid",
-              isGrid: true,
-              ratio: "16:9",
-              prompt: `${text}，2x2 四格统一光影与主唱造型定妆预览`,
-            },
-            { op: "connect", from: `mv_cam_${suffix}`, to: `mv_grid_${suffix}`, port: "camera" },
-          ],
-        };
-        replyText =
-          "已起草「音乐 MV · 第一阶段定妆宫格」变更提案（仅修改结构不扣费）。应用后可先以 0.05 支生成 2×2 风格锁图。";
-      } else if (text.includes("短剧") || text.includes("三视图")) {
-        initialPayload = {
-          baseRevision: graph.contentRevision,
-          ops: [
-            {
-              op: "create",
-              alias: `char_sheet_${suffix}`,
-              kind: "image",
-              title: "单角色三视图设定板",
-              stage: "style",
-              ratio: "16:9",
-              prompt: `${text}，单角色正面/侧面/背面三视图，纯灰棚拍底，服装五官完全一致`,
-            },
-            {
-              op: "create",
-              alias: `scene_shot_${suffix}`,
-              kind: "image",
-              title: "短剧镜 1 高清首帧",
-              stage: "keyframe",
-              ratio: "9:16",
-              prompt: `${text}，9:16 竖屏短剧第一镜，精准继承单角色外观`,
-            },
-            { op: "connect", from: `char_sheet_${suffix}`, to: `scene_shot_${suffix}`, port: "reference" },
-          ],
-        };
-        replyText =
-          "已生成「短剧单角色三视图 → 精准接线防串脸」提案（仅修改结构，不扣费）。";
       } else {
-        initialPayload = {
-          baseRevision: graph.contentRevision,
-          ops: [
-            {
-              op: "create",
-              alias: `kf_new_${suffix}`,
-              kind: "image",
-              title: "新增关键帧构图",
-              stage: "keyframe",
-              ratio: "16:9",
-              prompt: text,
-            },
-            {
-              op: "create",
-              alias: `vid_new_${suffix}`,
-              kind: "video",
-              title: "新增 H3 镜头",
-              stage: "video",
-              seconds: 5,
-              ratio: "16:9",
-              tier: "fast",
-              prompt: text,
-            },
-            { op: "connect", from: `kf_new_${suffix}`, to: `vid_new_${suffix}`, port: "firstFrame" },
-          ],
-        };
-        replyText =
-          "已生成扁平画布变更提案（含关键帧与首帧驱动连线）。接入首帧后询价将明确提示自动切换至 omni 通道。";
+        initialPayload = buildAgentPlanPayload(graph, agent, text, now);
+        replyText = customerBeta
+          ? `「${agent.name}」已按 ${agent.defaults.ratio} · ${agent.defaults.seconds}s 规则起草分镜提案（仅修改结构不扣费）。点击下方「应用提案到画布」即可加入当前工程。`
+          : `「${agent.name}」已生成扁平画布变更提案（默认 ${agent.defaults.ratio} · ${agent.defaults.seconds}s，仅修改结构不扣费；后续执行仍须服务端询价与审批）。`;
       }
 
       const checked = validatePlanWithSingleRepair(graph, initialPayload, repairFn, now);
@@ -1519,6 +1568,7 @@ export const useStudioStore = create<StudioState>((set, get) => {
       const botMsg: DirectorMessage = {
         id: `a_${now + 1}`,
         role: "assistant",
+        agentName: agent.name,
         at: now + 1,
         text: checked.ok
           ? replyText
@@ -1533,7 +1583,17 @@ export const useStudioStore = create<StudioState>((set, get) => {
             }
           : undefined,
       };
-      set({ messages: [...messages, userMsg, botMsg] });
+      set({
+        activeAgentId: agent.id,
+        messages: [...messages, userMsg, botMsg],
+        ...(options?.navigateToChat
+          ? { mobileTab: "agents", agentSubTab: "chat", rightTab: "director" }
+          : {}),
+      });
+    },
+
+    sendDirectorPrompt: (prompt, simulateRepairCase) => {
+      get().runAgentPrompt(prompt, { simulateRepairCase });
     },
 
     applyProposal: (messageId) => {
@@ -2163,7 +2223,7 @@ export const useStudioStore = create<StudioState>((set, get) => {
         set({
           graph: boundGraph,
           resolvedAssetUrls,
-          projects: allRows.map((r) => ({ projectId: r.projectId, title: r.title, updatedAt: r.updatedAt })),
+          projects: mapProjectSummaries(allRows),
           selectedNodeId: boundGraph.nodes[0]?.id ?? null,
           lastAppliedUndoDelta: null,
           lastRemovedTimelineClip: null,
@@ -2190,7 +2250,7 @@ export const useStudioStore = create<StudioState>((set, get) => {
       set({
         graph: res.data.graph,
         resolvedAssetUrls: {},
-        projects: allRows.map((r) => ({ projectId: r.projectId, title: r.title, updatedAt: r.updatedAt })),
+        projects: mapProjectSummaries(allRows),
         selectedNodeId: res.data.graph.nodes[0]?.id ?? null,
         lastAppliedUndoDelta: null,
         lastRemovedTimelineClip: null,

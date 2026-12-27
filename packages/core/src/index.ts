@@ -3,6 +3,7 @@ export * from "./schema";
 export * from "./camera";
 export * from "./pricing";
 export * from "./director";
+export * from "./agents";
 export * from "./mockGateway";
 export * from "./keyCheck";
 export * from "./exportImport";

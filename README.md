@@ -2,17 +2,17 @@
 
 ## Android 客户端下载（内测版）
 
-- **最新安装包直链（v0.2.0-beta.2 · build 20003）**：  
-  [点击下载 `DeerStudio-0.2.0-beta.2-release.apk` (4.50 MiB)](https://github.com/oracle9i88/deer-studio/releases/download/v0.2.0-beta.2/DeerStudio-0.2.0-beta.2-release.apk)
+- **最新安装包直链（v0.2.0-beta.3 · build 20004）**：  
+  [点击下载 `DeerStudio-0.2.0-beta.3-release.apk` (4.5 MiB)](https://github.com/oracle9i88/deer-studio/releases/download/v0.2.0-beta.3/DeerStudio-0.2.0-beta.3-release.apk)
 - **全部发布版本**：[GitHub Releases](https://github.com/oracle9i88/deer-studio/releases)
-- **系统要求**：Android 8.0+（`minSdk 26`），固定包名 `studio.deer.app.beta`，支持从 `beta.1` 直接覆盖升级且保留本地工程与草稿。
-- **安装包 SHA-256**：`98c7177614313e169b21351258abfaa63c8507a840f09aa0699970ab77ae0d70`
-- **当前版本说明**：本版为**离线样片体验版**（零扣费、无需账号或充值、飞行模式可用），重点验证分镜编排、剪辑预览、工程包导入/导出与意见反馈体验；下一阶段将接入真实云端视频生成算力。
+- **系统要求**：Android 8.0+（`minSdk 26`），固定包名 `studio.deer.app.beta`，支持从 `beta.1` / `beta.2` 直接覆盖升级且保留本地工程、自定义智能体与反馈草稿。
+- **安装包 SHA-256**：`5cac84de31af6e6284217517dc89df8b43fbd3d28f63624bfef7adfd48f65488`
+- **当前版本说明**：本版为**离线样片体验版**（零扣费、无需账号或充值、飞行模式可用），新增移动端**「首页直达」工作台**与**「超级智能体」板块**（内置 6 个垂类导演智能体 + 支持从外部渠道粘贴 JSON / Markdown / 提示词或选择文件一键导入与分享）；下一阶段将接入真实云端视频生成算力。
 
 ---
 
-> **当前里程碑**：`M2 Android 客户试用版（0.2.0-beta.2 / build 20003）` + `M1b 离线全链路联调版（Web ⇄ 本地 SQLite WAL 白名单 BFF）`（零生产集群改动、零真实计费请求、100% 独立洁净室仓库）。  
-> 显示名暂定 **Deer Studio**（中文备选：**镜次**），Android 内测固定包名 `studio.deer.app.beta`（`androidScheme: "https"`, `hostname: "localhost"` 永久固定，确保覆盖安装升级不丢本地工程与反馈草稿）。
+> **当前里程碑**：`M2 Android 客户试用版（0.2.0-beta.3 / build 20004）` + `M1b 离线全链路联调版（Web ⇄ 本地 SQLite WAL 白名单 BFF）`（零生产集群改动、零真实计费请求、100% 独立洁净室仓库）。  
+> 显示名暂定 **Deer Studio**（中文备选：**镜次**），Android 内测固定包名 `studio.deer.app.beta`（`androidScheme: "https"`, `hostname: "localhost"` 永久固定，确保覆盖安装升级不丢本地工程、已导入智能体与反馈草稿）。
 
 ## M2 Android 客户试用版特性（`VITE_DEER_APP_FLAVOR=customer-beta`）
 

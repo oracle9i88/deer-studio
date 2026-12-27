@@ -1,12 +1,16 @@
 import { describe, expect, test } from "bun:test";
 import {
   BRAND,
+  BUILTIN_AGENT_PACKS,
   createDemoClayStoryboard,
   exportFullProjectZip,
   importFullProjectZip,
+  parseExternalAgentImport,
+  SAMPLE_EXTERNAL_AGENT_MARKDOWN,
   sha256Hex,
   validateAndApplyPlanOps,
 } from "@deer-studio/core";
+import { getAllAgents, resolveAgentById } from "../src/lib/agentStore";
 import { resolveAppFlavor } from "../src/lib/appMode";
 import { makeContentAddressedAssetId } from "../src/lib/assetStore";
 import type { StoredRunRow } from "../src/lib/db";
@@ -296,8 +300,8 @@ describe("Deer Studio Web Invariants (Content-Addressed Assets & Semantic Propos
         selectedShotTitle: "视频段 2 · 镜 2→3",
       },
     });
-    expect(payload.version).toBe("0.2.0-beta.2");
-    expect(payload.build).toBe(20003);
+    expect(payload.version).toBe("0.2.0-beta.3");
+    expect(payload.build).toBe(20004);
     expect(payload.appId).toBe("studio.deer.app.beta");
     expect(payload.autoAttachedProjectOrSecrets).toBe(false);
 
@@ -317,10 +321,25 @@ describe("Deer Studio Web Invariants (Content-Addressed Assets & Semantic Propos
       },
       context: { pageLabel: "分镜流", selectedShotTitle: "视频段 2 · 镜 2→3" },
     });
-    expect(shareText).toContain("0.2.0-beta.2 (build 20003)");
-    expect(shareText).toContain("studio.deer.app.beta");
+    expect(shareText).toContain("0.2.0-beta.3 (build 20004)");
+    expect(shareText).toContain("studio·deer·app·beta");
+    expect(shareText).not.toContain("studio.deer.app.beta");
     expect(shareText).toContain("所在页面：分镜流 / 视频段 2 · 镜 2→3");
     expect(shareText).toContain("未自动附带工程、素材或任何密钥");
+  });
+
+  test("M2 beta.3 Super Agents: imported custom agents appear first, resolve safely, and never overwrite built-in agents", () => {
+    const imported = parseExternalAgentImport(SAMPLE_EXTERNAL_AGENT_MARKDOWN, {
+      now: 1_766_900_000_000,
+      sourceChannel: "paste",
+    });
+    expect(imported.ok).toBe(true);
+    const customList = imported.agents;
+    const merged = getAllAgents(customList);
+    expect(merged.length).toBe(BUILTIN_AGENT_PACKS.length + 1);
+    expect(merged[0]!.id).toBe(customList[0]!.id);
+    expect(resolveAgentById(customList, customList[0]!.id).name).toBe("电影感雨夜氛围导演");
+    expect(resolveAgentById(customList, "nonexistent-id").id).toBe(BUILTIN_AGENT_PACKS[0]!.id);
   });
 
   test("Codex Round-6 beta.2: short-clip duplicate never creates negative trimStartSec, round-trips .deer.zip cleanly, rejects legacy invalid negative trim, and unifies 0.5s xfade duration", async () => {
