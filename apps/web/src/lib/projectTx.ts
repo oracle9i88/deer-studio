@@ -4,7 +4,6 @@ import { studioDb } from "./db";
 const PROJECT_SYNC_CHANNEL = "deer_studio_project_sync_v1";
 
 export interface ProjectSyncEvent {
-  tenantId: string;
   projectId: string;
   revision: number;
   at: number;
@@ -147,7 +146,6 @@ export function applySemanticUndoDelta(latest: CanvasGraph, delta: ProposalUndoD
 }
 
 export interface CommitMutationOptions {
-  tenantId: string;
   projectId: string;
   expectedRevision: number;
   /**
@@ -173,11 +171,11 @@ export type CommitMutationResult =
 export async function commitProjectMutation(
   opts: CommitMutationOptions,
 ): Promise<CommitMutationResult> {
-  const lockName = `deer_studio_project_tx_${opts.tenantId}_${opts.projectId}`;
+  const lockName = `deer_studio_project_tx_${opts.projectId}`;
   const exec = async (): Promise<CommitMutationResult> => {
     const stored = await studioDb.projects.get(opts.projectId);
-    if (!stored || stored.tenantId !== opts.tenantId) {
-      return { ok: false, conflict: false, reason: "工程不存在或不属于当前租户。" };
+    if (!stored) {
+      return { ok: false, conflict: false, reason: "工程不存在或已被删除。" };
     }
 
     const latest = stored.graph;
@@ -223,14 +221,12 @@ export async function commitProjectMutation(
 
     await studioDb.projects.put({
       projectId: result.projectId,
-      tenantId: opts.tenantId,
       title: result.title,
       graph: result,
       updatedAt: now,
     });
 
     broadcastProjectSync({
-      tenantId: opts.tenantId,
       projectId: result.projectId,
       revision: result.revision,
       at: now,

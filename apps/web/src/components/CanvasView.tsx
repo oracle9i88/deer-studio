@@ -31,7 +31,7 @@ interface StudioFlowNodeData extends Record<string, unknown> {
   customerBeta: boolean;
   runStatus?: string;
   stale?: boolean;
-  onQuote: (nodeId: string) => void;
+  onGenerate: (nodeId: string) => void;
   onEdit: (nodeId: string) => void;
   onReconcile: () => void;
   onCompare: (nodeId: string) => void;
@@ -47,7 +47,7 @@ const KIND_LABELS: Record<StudioNodeKind, string> = {
 };
 
 const StudioNodeCard = memo(({ data, selected }: NodeProps<Node<StudioFlowNodeData>>) => {
-  const { node, resolvedPreviewUrl, hasCompare, customerBeta, runStatus, stale, onQuote, onEdit, onReconcile, onCompare } = data;
+  const { node, resolvedPreviewUrl, hasCompare, customerBeta, runStatus, stale, onGenerate, onEdit, onReconcile, onCompare } = data;
   const canExecute = node.kind === "image" || node.kind === "video" || node.kind === "master";
   const isPending = runStatus === "unknown" || runStatus === "submitting" || runStatus === "running";
 
@@ -146,12 +146,12 @@ const StudioNodeCard = memo(({ data, selected }: NodeProps<Node<StudioFlowNodeDa
                 onClick={(e) => {
                   e.stopPropagation();
                   if (isPending) onReconcile();
-                  else onQuote(node.id);
+                  else onGenerate(node.id);
                 }}
                 className="flex items-center gap-1 text-[12px] font-semibold text-[#df9e42] hover:text-[#f3ba64] cursor-pointer"
               >
                 <Play className="w-3 h-3" />
-                <span>{runStatus === "unknown" ? "核对原单" : isPending ? "执行中" : "询价"}</span>
+                <span>{runStatus === "unknown" ? "核对原单" : isPending ? "执行中" : "生成"}</span>
               </button>
             )
           )}
@@ -176,13 +176,13 @@ export const CanvasView: React.FC = () => {
     moveNodePosition,
     connectNodes,
     addQuickNode,
-    requestQuoteForNodes,
+    generateNodes,
     reconcilePendingRuns,
     openABCompare,
   } = useStudioStore();
   const customerBeta = isCustomerBetaMode();
 
-  const onQuote = useCallback((id: string) => void requestQuoteForNodes([id]), [requestQuoteForNodes]);
+  const onGenerate = useCallback((id: string) => void generateNodes([id]), [generateNodes]);
   const onEdit = useCallback((id: string) => openNodeEditor(id), [openNodeEditor]);
   const onReconcile = useCallback(() => void reconcilePendingRuns(true), [reconcilePendingRuns]);
   const onCompare = useCallback((id: string) => openABCompare(id, customerBeta), [openABCompare, customerBeta]);
@@ -207,14 +207,14 @@ export const CanvasView: React.FC = () => {
             customerBeta,
             runStatus: customerBeta ? undefined : latest?.status,
             stale: customerBeta ? false : Boolean(latest?.staleReason),
-            onQuote,
+            onGenerate,
             onEdit,
             onReconcile,
             onCompare,
           },
         };
       }),
-    [graph.nodes, graph.projectId, resolvedAssetUrls, runs, selectedNodeId, customerBeta, onQuote, onEdit, onReconcile, onCompare],
+    [graph.nodes, graph.projectId, resolvedAssetUrls, runs, selectedNodeId, customerBeta, onGenerate, onEdit, onReconcile, onCompare],
   );
 
   // Smooth local React Flow node state so dragging tracks pointer smoothly frame-by-frame,
@@ -276,7 +276,7 @@ export const CanvasView: React.FC = () => {
       <div className="absolute bottom-3 left-3 z-10 px-2.5 py-1 rounded-md bg-[#121715]/90 border border-[#242f2a] text-[12px] text-[#98a8a0] tabular-nums pointer-events-none">
         {customerBeta
           ? `内容版本 r${graph.contentRevision} · 排版已自动保存`
-          : `内容版本 r${graph.contentRevision} · 排版版本 L${graph.layoutRevision}（拖动不作废报价）`}
+          : `内容版本 r${graph.contentRevision} · 排版版本 L${graph.layoutRevision}（拖动不影响已生成结果）`}
       </div>
 
       <ReactFlow

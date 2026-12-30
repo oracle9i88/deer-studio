@@ -15,7 +15,7 @@ import {
 } from "./schema";
 
 const ASPECT_RATIOS = ["16:9", "9:16", "1:1", "4:3", "3:4", "21:9"] as const;
-const VIDEO_TIERS = ["fast", "cinema", "omni"] as const;
+const VIDEO_TIERS = ["fast", "cinema", "looped", "ref", "omni"] as const;
 const ENHANCE_MODES = ["none", "1080p_master", "2k", "4k"] as const;
 const TARGET_HANDLES = [
   "prompt",
@@ -226,7 +226,7 @@ function buildDefaultNodeConfig(
 
 /**
  * Validates and applies a declarative `plan_canvas` payload strictly on a cloned copy of
- * the graph. Zero billing side-effects. Returns structured single-retry repair issues on failure.
+ * the graph. Never starts a generation. Returns structured single-retry repair issues on failure.
  */
 export function validateAndApplyPlanOps(
   graph: CanvasGraph,

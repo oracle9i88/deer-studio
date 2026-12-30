@@ -1,7 +1,6 @@
 import React from "react";
 import {
   compileCameraPrompt,
-  formatUnits,
   type CameraNodeConfig,
   type ImageNodeConfig,
   type MasterNodeConfig,
@@ -47,7 +46,8 @@ export const StoryboardView: React.FC = () => {
     expandGridNode,
     createVideoSeriesFromKeyframes,
     syncVideoNodesToTimeline,
-    requestQuoteForNodes,
+    generateNodes,
+    isSubmitting,
     reconcilePendingRuns,
     openABCompare,
     duplicateTimelineClip,
@@ -88,13 +88,13 @@ export const StoryboardView: React.FC = () => {
 
   return (
     <div className="h-full overflow-y-auto px-3.5 md:px-6 py-4 md:py-5 space-y-6 md:space-y-8 max-w-[1160px] mx-auto pb-28 md:pb-10">
-      {/* Customer Beta First-Screen Action Strip: Play Preview + Edit + Save Bundle (zero dev/quota jargon) */}
+      {/* Customer Beta First-Screen Action Strip: Play Preview + Edit + Save Bundle (zero dev jargon) */}
       {customerBeta && (
         <section className="p-3.5 sm:p-4 rounded-xl bg-[#121a17] border border-[#2c4237] flex flex-col sm:flex-row sm:items-center justify-between gap-3">
           <div className="space-y-1 min-w-0">
             <div className="flex flex-wrap items-center gap-2">
               <span className="text-[14px] font-semibold text-[#f1f4f2]">
-                内置样片分镜试用 · 全程离线不扣费
+                内置样片分镜试用 · 全程离线
               </span>
               <span className="text-[12px] text-[#7ee8ba] tabular-nums">
                 当前时间线 {graph.timeline.clips.length} 段 · {totalTimelineSec.toFixed(1)}s
@@ -138,8 +138,9 @@ export const StoryboardView: React.FC = () => {
               {!customerBeta && failedVideoIds.length > 0 && (
                 <button
                   type="button"
-                  onClick={() => void requestQuoteForNodes(failedVideoIds, true)}
-                  className="flex items-center gap-1.5 px-3 py-1.5 rounded-md bg-[#df9e42] text-[#0b0e0d] text-[13px] font-semibold hover:bg-[#eab05c] cursor-pointer"
+                  disabled={isSubmitting}
+                  onClick={() => void generateNodes(failedVideoIds)}
+                  className="flex items-center gap-1.5 px-3 py-1.5 rounded-md bg-[#df9e42] text-[#0b0e0d] text-[13px] font-semibold hover:bg-[#eab05c] disabled:opacity-60 cursor-pointer"
                 >
                   <RotateCcw className="w-3.5 h-3.5" />
                   <span>仅重试失败的 {failedVideoIds.length} 段</span>
@@ -151,11 +152,12 @@ export const StoryboardView: React.FC = () => {
                   {!customerBeta && (
                     <button
                       type="button"
-                      onClick={() => void requestQuoteForNodes(activeNewBatchIds)}
-                      className="flex items-center gap-1.5 px-3 py-1.5 rounded-md bg-[#df9e42] text-[#0b0e0d] text-[13px] font-semibold hover:bg-[#eab05c] cursor-pointer"
+                      disabled={isSubmitting}
+                      onClick={() => void generateNodes(activeNewBatchIds)}
+                      className="flex items-center gap-1.5 px-3 py-1.5 rounded-md bg-[#df9e42] text-[#0b0e0d] text-[13px] font-semibold hover:bg-[#eab05c] disabled:opacity-60 cursor-pointer"
                     >
                       <Play className="w-3.5 h-3.5" />
-                      <span>询价本次新建（{activeNewBatchIds.length} 段）</span>
+                      <span>生成本次新建（{activeNewBatchIds.length} 段）</span>
                     </button>
                   )}
                   <button
@@ -187,13 +189,9 @@ export const StoryboardView: React.FC = () => {
               ) : (
                 <button
                   type="button"
-                  onClick={() =>
-                    void requestQuoteForNodes(
-                      videoNodes.map((n) => n.id),
-                      activeNewBatchIds.length > 0 || failedVideoIds.length > 0,
-                    )
-                  }
-                  className={`flex items-center gap-1.5 px-3 py-1.5 rounded-md text-[13px] font-semibold transition-colors duration-150 cursor-pointer ${
+                  disabled={isSubmitting}
+                  onClick={() => void generateNodes(videoNodes.map((n) => n.id))}
+                  className={`flex items-center gap-1.5 px-3 py-1.5 rounded-md text-[13px] font-semibold transition-colors duration-150 disabled:opacity-60 cursor-pointer ${
                     failedVideoIds.length === 0 && activeNewBatchIds.length === 0
                       ? "bg-[#df9e42] text-[#0b0e0d] hover:bg-[#eab05c]"
                       : "bg-[#19201d] border border-[#34433c] text-[#f1f4f2] hover:bg-[#212a26]"
@@ -203,7 +201,7 @@ export const StoryboardView: React.FC = () => {
                   <span>
                     {activeNewBatchIds.length > 0 || failedVideoIds.length > 0
                       ? `全部重做（${videoNodes.length} 段）`
-                      : "整批询价并审批出片"}
+                      : `整批生成（${videoNodes.length} 段）`}
                   </span>
                 </button>
               )}
@@ -268,7 +266,7 @@ export const StoryboardView: React.FC = () => {
                       <p className="text-[13px] text-[#98a8a0] line-clamp-2">{cfg.prompt}</p>
                       {!customerBeta && hasFl && cfg.requestedTier !== "omni" && (
                         <p className="text-[13px] text-[#df9e42]">
-                          已接首尾帧：询价将切换 omni 路由
+                          已接首尾帧：生成时将切换 omni 路由
                         </p>
                       )}
                       {!customerBeta && cfg.inlineEnhance !== "none" && !enhanceFailed && (
@@ -320,11 +318,12 @@ export const StoryboardView: React.FC = () => {
                             type="button"
                             onClick={(e) => {
                               e.stopPropagation();
-                              void requestQuoteForNodes([node.id], Boolean(run));
+                              void generateNodes([node.id]);
                             }}
-                            className="text-[13px] font-semibold text-[#df9e42] hover:underline cursor-pointer"
+                            disabled={isSubmitting}
+                            className="text-[13px] font-semibold text-[#df9e42] hover:underline disabled:opacity-60 cursor-pointer"
                           >
-                            {run ? "再生成询价" : "询价执行"}
+                            {run ? "重新生成" : "生成"}
                           </button>
                         )}
                         <button
@@ -423,12 +422,13 @@ export const StoryboardView: React.FC = () => {
                           type="button"
                           onClick={(e) => {
                             e.stopPropagation();
-                            void requestQuoteForNodes([node.id]);
+                            void generateNodes([node.id]);
                           }}
-                          className="flex items-center gap-1.5 px-3 py-1.5 rounded-md bg-[#df9e42] text-[#0b0e0d] text-[13px] font-semibold hover:bg-[#eab05c] cursor-pointer"
+                          disabled={isSubmitting}
+                          className="flex items-center gap-1.5 px-3 py-1.5 rounded-md bg-[#df9e42] text-[#0b0e0d] text-[13px] font-semibold hover:bg-[#eab05c] disabled:opacity-60 cursor-pointer"
                         >
                           <Play className="w-3.5 h-3.5" />
-                          <span>询价生成宫格</span>
+                          <span>生成宫格</span>
                         </button>
                       )}
                       <button
@@ -445,7 +445,7 @@ export const StoryboardView: React.FC = () => {
                     </div>
                     {run && (
                       <div className="text-[13px] text-[#98a8a0] tabular-nums">
-                        最近运行：{run.status} · {formatUnits(run.quotedWeightedMs)} 支
+                        最近运行：{run.status} · {run.resolvedModel}
                       </div>
                     )}
                   </div>
@@ -497,11 +497,12 @@ export const StoryboardView: React.FC = () => {
               {!customerBeta && (
                 <button
                   type="button"
-                  onClick={() => void requestQuoteForNodes(keyframeNodes.map((n) => n.id))}
-                  className="flex items-center gap-1.5 px-3 py-1.5 rounded-md bg-[#19201d] border border-[#34433c] text-[#f1f4f2] text-[13px] font-medium hover:bg-[#212a26] cursor-pointer"
+                  disabled={isSubmitting}
+                  onClick={() => void generateNodes(keyframeNodes.map((n) => n.id))}
+                  className="flex items-center gap-1.5 px-3 py-1.5 rounded-md bg-[#19201d] border border-[#34433c] text-[#f1f4f2] text-[13px] font-medium hover:bg-[#212a26] disabled:opacity-60 cursor-pointer"
                 >
                   <Play className="w-3.5 h-3.5 text-[#df9e42]" />
-                  <span>整批询价重绘</span>
+                  <span>整批重绘</span>
                 </button>
               )}
               <button
@@ -598,11 +599,12 @@ export const StoryboardView: React.FC = () => {
                           type="button"
                           onClick={(e) => {
                             e.stopPropagation();
-                            void requestQuoteForNodes([node.id], Boolean(run));
+                            void generateNodes([node.id]);
                           }}
-                          className="text-[13px] font-medium text-[#df9e42] hover:underline cursor-pointer"
+                          disabled={isSubmitting}
+                          className="text-[13px] font-medium text-[#df9e42] hover:underline disabled:opacity-60 cursor-pointer"
                         >
-                          询价重绘
+                          重绘
                         </button>
                       )}
                     </div>
@@ -1005,14 +1007,15 @@ export const StoryboardView: React.FC = () => {
                     </button>
                     <button
                       type="button"
-                      onClick={() => void requestQuoteForNodes([masterNodes[0]!.id])}
-                      className="flex items-center gap-1.5 px-3.5 py-1.5 rounded-md bg-[#df9e42] text-[#0b0e0d] text-[13px] font-semibold hover:bg-[#eab05c] cursor-pointer"
+                      disabled={isSubmitting}
+                      onClick={() => void generateNodes([masterNodes[0]!.id])}
+                      className="flex items-center gap-1.5 px-3.5 py-1.5 rounded-md bg-[#df9e42] text-[#0b0e0d] text-[13px] font-semibold hover:bg-[#eab05c] disabled:opacity-60 cursor-pointer"
                     >
                       <Scissors className="w-3.5 h-3.5" />
                       <span>
                         {(masterNodes[0]!.config as MasterNodeConfig).enhanceMode === "none"
-                          ? "询价合片导出"
-                          : "询价精修并合片"}
+                          ? "合片导出"
+                          : "精修并合片"}
                       </span>
                     </button>
                   </>

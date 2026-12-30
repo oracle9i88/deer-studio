@@ -24,25 +24,24 @@ export const TopBar: React.FC = () => {
     viewMode,
     setViewMode,
     setMobileTab,
-    usage,
     runs,
     setOpenModal,
     switchProject,
     createBlankProject,
     cloneDemoProject,
     reconcilePendingRuns,
-    reconnectLedger,
-    h3Verified,
+    reconnectBackend,
     backendMode,
-    usageStaleAt,
-    usageUnavailable,
+    backendInfo,
+    llmConfig,
+    llmVerified,
   } = useStudioStore();
 
   const [projectMenuOpen, setProjectMenuOpen] = useState(false);
   const customerBeta = isCustomerBetaMode();
   const unknownCount = customerBeta ? 0 : runs.filter((r) => r.status === "unknown").length;
-  const staleTimeLabel = usageStaleAt
-    ? new Date(usageStaleAt).toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit" })
+  const lastSeenLabel = backendInfo.lastReachableAt
+    ? new Date(backendInfo.lastReachableAt).toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit" })
     : null;
 
   return (
@@ -126,7 +125,7 @@ export const TopBar: React.FC = () => {
                   </div>
                   <div className="max-h-[220px] overflow-y-auto p-2 space-y-1">
                     <div className="px-2 py-1 text-[12px] text-[#98a8a0]">
-                      切换当前租户工程（{projects.length}）
+                      切换工程（{projects.length}）
                     </div>
                     {projects.map((p) => (
                       <button
@@ -188,42 +187,44 @@ export const TopBar: React.FC = () => {
           </button>
         </div>
 
-        {/* Right: Customer Beta Honest Free-Demo Pill OR Dev/QA Quota Pill + Actions */}
+        {/* Right: Customer Beta Offline-Demo Pill OR Engine Status Pill + Actions */}
         <div className="flex items-center gap-1.5 shrink-0">
           {customerBeta ? (
             <button
               type="button"
               onClick={() => setOpenModal("about-beta")}
               className="flex items-center gap-1 px-2 sm:px-2.5 py-1.5 rounded-md bg-[#13241c] border border-[#2e5d47] hover:border-[#3ca374] text-[12px] sm:text-[13px] text-[#7ee8ba] font-medium whitespace-nowrap transition-[border-color] duration-150 cursor-pointer"
-              title="内置样片离线体验，不扣费"
+              title="内置样片离线体验"
             >
               <Sparkles className="w-3.5 h-3.5 shrink-0 text-[#3ca374]" />
-              <span>样片体验 · 不扣费</span>
+              <span>样片体验 · 离线</span>
             </button>
           ) : (
             <button
               type="button"
               onClick={() => setOpenModal("engine")}
               className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-md bg-[#161d1a] border border-[#242f2a] hover:border-[#34433c] text-[13px] whitespace-nowrap transition-[border-color] duration-150 cursor-pointer"
-              title="引擎配置与租户切换（密钥仅存内存）"
+              title="引擎配置：任务后端与自带模型 Key（密钥仅存内存）"
             >
-              <span className="tabular-nums font-medium text-[#df9e42]">
+              <span className="font-medium text-[#df9e42]">
                 {backendMode === "bff-unreachable"
-                  ? usageUnavailable
-                    ? "余额暂不可用"
-                    : `上次 ${usage.availableUnitsDisplay} 支`
-                  : `${usage.availableUnitsDisplay} 支`}
-              </span>
-              <span className="hidden lg:inline text-[#98a8a0]">
-                {backendMode === "bff-unreachable"
-                  ? staleTimeLabel
-                    ? `账本离线 (${staleTimeLabel})`
-                    : "账本离线"
-                  : h3Verified
-                    ? "H3 已载入"
+                  ? "任务后端离线"
+                  : backendInfo.liveGateway
+                    ? "实机 H3"
                     : backendMode === "sqlite-bff"
                       ? "SQLite BFF"
                       : "本地演示"}
+              </span>
+              <span className="hidden lg:inline text-[#98a8a0]">
+                {backendMode === "bff-unreachable"
+                  ? lastSeenLabel
+                    ? `上次在线 ${lastSeenLabel}`
+                    : "请检查 BFF"
+                  : llmVerified
+                    ? "模型 Key 已连通"
+                    : llmConfig.apiKey
+                      ? "模型 Key 已填写"
+                      : "接入模型 Key"}
               </span>
               <SlidersHorizontal className="w-3.5 h-3.5 text-[#98a8a0]" />
             </button>
@@ -250,7 +251,7 @@ export const TopBar: React.FC = () => {
         </div>
       </header>
 
-      {/* Dedicated Full-Width Recovery / Ledger Offline Strip (Dev/BFF mode only) */}
+      {/* Dedicated Full-Width Recovery / Backend Offline Strip (Dev/BFF mode only) */}
       {!customerBeta && backendMode === "bff-unreachable" && unknownCount === 0 && (
         <div
           role="status"
@@ -259,16 +260,16 @@ export const TopBar: React.FC = () => {
           <div className="flex items-center gap-2 text-[#f6c478] min-w-0">
             <AlertTriangle className="w-4 h-4 shrink-0 text-[#df9e42]" />
             <span>
-              原 SQLite 账本暂不可达（离线编辑不受影响，已阻止切回本地演示账本以防误判）
+              原 BFF 任务后端暂不可达（离线编辑不受影响，已阻止切回本地演示后端以防误判）
             </span>
           </div>
           <button
             type="button"
-            onClick={() => void reconnectLedger()}
+            onClick={() => void reconnectBackend()}
             className="flex items-center gap-1.5 px-3 py-1 rounded-md bg-[#df9e42] text-[#0b0e0d] font-semibold hover:bg-[#eab05c] transition-colors duration-150 cursor-pointer shrink-0"
           >
             <RefreshCw className="w-3.5 h-3.5" />
-            <span>重连原账本</span>
+            <span>重连任务后端</span>
           </button>
         </div>
       )}
@@ -282,8 +283,8 @@ export const TopBar: React.FC = () => {
             <AlertTriangle className="w-4 h-4 shrink-0 text-[#df9e42]" />
             <span className="tabular-nums">
               {backendMode === "bff-unreachable"
-                ? `原账本暂不可达，保留 ${unknownCount} 条待核对任务（严禁换键重发）`
-                : `存在 ${unknownCount} 条待核对任务（网关可能已受理，严禁换键重发）`}
+                ? `原任务后端暂不可达，保留 ${unknownCount} 条待核对任务（切勿换键重发）`
+                : `存在 ${unknownCount} 条待核对任务（网关可能已受理，切勿换键重发）`}
             </span>
           </div>
           <button

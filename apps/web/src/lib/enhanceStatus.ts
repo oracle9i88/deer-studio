@@ -22,6 +22,11 @@ export interface NodeEnhanceStatusInfo {
   detailSubtitle: string;
 }
 
+/** True when the run was a standalone enhance or a generation with enhancement switched on. */
+export function requestedEnhance(run: StoredRunRow): boolean {
+  return run.op === "enhance" || (run.enhanceMode !== undefined && run.enhanceMode !== "none");
+}
+
 /**
  * Single source of truth for enhance status across MobileMasterView, ABComparatorModal,
  * and StoryboardView (fixes Codex P2 status mismatch!).
@@ -30,7 +35,7 @@ export interface NodeEnhanceStatusInfo {
  * 2. Any unresolved `unknown` run on this node
  * 3. Any active `submitting` / `running` run on this node (NEVER masked by an older failed run!)
  * 4. Real succeeded run with BOTH `orig` & `enhanced` artifacts
- * 5. Real run where enhance was requested and failed (`orig` preserved, enhance fee released)
+ * 5. Real run where enhance was requested and failed (`orig` preserved)
  * 6. Real run where enhance was never requested (`orig` only)
  * 7. Zero real runs + bundled demo previews -> explicitly labeled `sample_demo` (NEVER "已完成")!
  */
@@ -70,15 +75,13 @@ export function deriveNodeEnhanceStatus(params: {
       origArtifactId,
       enhancedArtifactId,
       shortLabel: "待核对恢复原单（原片保留）",
-      detailSubtitle: "存在未决待核对任务，请先向原账本核对恢复原单，严禁换键重发",
+      detailSubtitle: "存在未决待核对任务，请先向原任务后端核对恢复原单，切勿换键重发",
     };
   }
 
   const activeRunning = nodeRuns.find((r) => r.status === "submitting" || r.status === "running");
   if (activeRunning) {
-    const isEnhanceJob =
-      activeRunning.op === "enhance" ||
-      activeRunning.reservations.some((res) => res.feeKind === "enhance");
+    const isEnhanceJob = requestedEnhance(activeRunning);
     return {
       state: "running",
       activeRun,
@@ -119,18 +122,12 @@ export function deriveNodeEnhanceStatus(params: {
   }
 
   const latestAttempt = nodeRuns[0];
-  const latestRequestedEnhance = Boolean(
-    latestAttempt &&
-      (latestAttempt.op === "enhance" ||
-        latestAttempt.reservations.some((r) => r.feeKind === "enhance")),
-  );
+  const latestRequestedEnhance = Boolean(latestAttempt && requestedEnhance(latestAttempt));
   const latestEnhanceFailed = Boolean(
     latestRequestedEnhance &&
       origArtifactId &&
       !latestAttempt?.artifactIds.enhanced &&
-      (latestAttempt?.reservations.some((r) => r.feeKind === "enhance" && r.phase === "released") ||
-        Boolean(latestAttempt?.error?.includes("精修")) ||
-        latestAttempt?.status === "failed"),
+      (Boolean(latestAttempt?.error?.includes("精修")) || latestAttempt?.status === "failed"),
   );
 
   if (latestEnhanceFailed) {
@@ -139,7 +136,7 @@ export function deriveNodeEnhanceStatus(params: {
       activeRun: latestAttempt ?? activeRun,
       origArtifactId,
       shortLabel: "原片已保留，精修失败（可单独重试）",
-      detailSubtitle: "本次运行仅保留了不可变原片，精修产物未生成（精修预占已独立释放）",
+      detailSubtitle: "本次运行仅保留了不可变原片，精修产物未生成，可单独重试精修",
     };
   }
 

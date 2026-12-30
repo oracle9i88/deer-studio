@@ -10,43 +10,10 @@ import type {
 } from "./schema";
 
 /**
- * Canonical integer accounting unit: 1 支 (30s fast video) === 30,000 weightedMs.
- * All quoting, reservation, settlement, release, and batch summation stay strictly
- * in exact integers; conversion to display "支" happens ONLY at presentation time.
+ * Batch planning: decides, for each selected node, which job runs on which route and model,
+ * and rejects combinations the gateway cannot execute. Deer Studio is free software, so a
+ * plan carries no prices, quotas or approvals — only what will run and why.
  */
-export const UNIT_WEIGHTED_MS = 30_000 as const;
-
-export const PRICE_VERSION = "2026-12-26.v1.7-integer-wms" as const;
-
-/** Exact integer multipliers scaled by 1000 (1.0x = 1000 ms per second). */
-export const ROUTE_MS_PER_SEC: Record<string, number> = {
-  fast: 1_000,
-  cinema: 1_800,
-  looped: 2_200,
-  omni: 6_000,
-  omni_544p: 3_500,
-  ref: 2_000,
-};
-
-/** Exact integer extra weightedMs per second for inline SeedVR2 enhancement. */
-export const INLINE_ENHANCE_MS_PER_SEC: Record<EnhanceMode, number> = {
-  none: 0,
-  "1080p_master": 800,
-  "2k": 1_000,
-  "4k": 1_500,
-};
-
-/** Standalone post-enhance pricing per second (distinct from inline enhance). */
-export const STANDALONE_ENHANCE_MS_PER_SEC: Record<EnhanceMode, number> = {
-  none: 0,
-  "1080p_master": 800,
-  "2k": 1_000,
-  "4k": 1_500,
-};
-
-/** Image generation exact weightedMs: 0.05 支 = 1,500 wms, 0.10 支 = 3,000 wms. */
-export const IMAGE_TEXT_WEIGHTED_MS = 1_500 as const;
-export const IMAGE_REF_WEIGHTED_MS = 3_000 as const;
 
 export const DEFAULT_CAPABILITIES: GatewayCapabilities = {
   version: "1.7.0-m1a-sim",
@@ -70,7 +37,6 @@ export const DEFAULT_CAPABILITIES: GatewayCapabilities = {
     verifiedRatios: ["16:9"],
   },
   artifactTtlHours: 72,
-  priceVersion: PRICE_VERSION,
 };
 
 /** v1.7.0 4×910B1 Looped-H3 TP4 live capability profile (unlocked when connected to h3_omni_gateway v1.7.0). */
@@ -104,7 +70,18 @@ export const V170_CAPABILITIES: GatewayCapabilities = {
     verifiedRatios: ["16:9"],
   },
   artifactTtlHours: 72,
-  priceVersion: "2026-12-28.v1.7.0",
+};
+
+/**
+ * Fail-closed profile used by a live BFF until the gateway's real `/v1/capabilities` has been
+ * read: every route is off, so nothing is dispatched on guessed capabilities.
+ */
+export const UNSYNCED_CAPABILITIES: GatewayCapabilities = {
+  version: "unsynced",
+  routes: { fast: false, cinema: false, looped: false, omni: false, ref: false },
+  disallowedCombinations: [],
+  enhance: { enabled: false, modelName: "SeedVR2-7B-Sharp", maxUploadMiB: 50, verifiedRatios: [] },
+  artifactTtlHours: 72,
 };
 
 export interface StandaloneEnhanceSpec {
@@ -120,11 +97,13 @@ export interface ResolvedArtifactMetadata {
   aspectRatio?: AspectRatio;
 }
 
-export interface QuoteLineItem {
+export type JobOp = "image" | "video" | "enhance" | "merge";
+
+export interface PlannedJob {
   nodeId: string;
   nodeAlias: string;
   nodeTitle: string;
-  op: "image" | "video" | "enhance" | "merge";
+  op: JobOp;
   requestedRoute: string;
   resolvedRoute: string;
   resolvedModel: string;
@@ -132,41 +111,27 @@ export interface QuoteLineItem {
   routeChangeReason?: string;
   inputDigest: string;
   sourceArtifactId?: string;
-  /** Authoritative billed duration & ratio (for standalone enhance: locked to immutable source artifact!). */
+  /** Duration and ratio the job will produce (standalone enhance: locked to the immutable source artifact). */
   durationSec?: number;
   aspectRatio?: AspectRatio;
-  baseWeightedMs: number;
-  enhanceWeightedMs: number;
-  totalWeightedMs: number;
-  /** Optional transparent duration breakdown for master merge/enhance billing. */
+  /** Enhancement applied by this job; "none" means only an original artifact is produced. */
+  enhanceMode: EnhanceMode;
+  /** Duration breakdown for master merge jobs. */
   durationNote?: {
     inputTotalSec: number;
     outputRenderedSec: number;
     outputFrames: number;
     derivedRatios: AspectRatio[];
   };
-  feeBreakdown: Array<{
-    feeKind: "image" | "video_base" | "enhance" | "merge";
-    label: string;
-    weightedMs: number;
-  }>;
 }
 
-export interface ServerQuote {
-  quoteId: string;
-  tenantId: string;
+export interface BatchPlan {
   projectId: string;
   contentRevision: number;
-  priceVersion: string;
-  items: QuoteLineItem[];
-  totalWeightedMs: number;
-  displayUnits: string;
-  createdAt: number;
-  expiresAt: number;
-  quoteToken: string;
+  items: PlannedJob[];
 }
 
-export interface QuoteError {
+export interface PlanError {
   code:
     | "DISALLOWED_REF_PLUS_FL2VA"
     | "ROUTE_UNAVAILABLE"
@@ -182,15 +147,6 @@ export interface QuoteError {
     | "EMPTY_BATCH";
   nodeId?: string;
   message: string;
-}
-
-/** Formats exact integer weightedMs to display "支" ONLY at UI boundaries. */
-export function formatUnits(weightedMs: number, decimals = 2): string {
-  if (!Number.isInteger(weightedMs)) {
-    throw new Error(`weightedMs must be an integer, got ${weightedMs}`);
-  }
-  const units = weightedMs / UNIT_WEIGHTED_MS;
-  return units.toFixed(decimals);
 }
 
 /** Stable deterministic string digest (FNV-1a 64-bit hex) for browser + Bun compatibility. */
@@ -273,7 +229,7 @@ export function inspectNodeInputs(graph: CanvasGraph, nodeId: string): ResolvedN
 
 export function computeNodeInputDigest(graph: CanvasGraph, node: CanvasNode): string {
   const inputs = inspectNodeInputs(graph, node.id);
-  // Deliberately excludes node.position so dragging on canvas NEVER invalidates quotes or runs.
+  // Deliberately excludes node.position so dragging on canvas NEVER invalidates runs.
   return stableDigest({
     kind: node.kind,
     config: node.config,
@@ -283,10 +239,9 @@ export function computeNodeInputDigest(graph: CanvasGraph, node: CanvasNode): st
 }
 
 /**
- * Canonical frozen request digest shared identically by Web Core and SQLite BFF.
- * Depends strictly on effective node inputs, standalone enhance target artifacts,
- * and timeline parameters — NEVER on the live price catalog so idempotent lookup
- * still works cleanly after a priceVersion bump.
+ * Canonical frozen request digest shared identically by Web Core and the SQLite BFF.
+ * Depends strictly on effective node inputs, standalone enhance target artifacts and
+ * timeline parameters, so an idempotent replay is recognised as the same request.
  */
 export function computeBatchRequestDigest(params: {
   graph: CanvasGraph;
@@ -336,7 +291,7 @@ function validateEnhanceRatio(
   ratio: AspectRatio,
   capabilities: GatewayCapabilities,
   nodeId: string,
-): QuoteError | null {
+): PlanError | null {
   if (mode === "none") return null;
   if (!capabilities.enhance.enabled) {
     return {
@@ -355,23 +310,24 @@ function validateEnhanceRatio(
   return null;
 }
 
+/** Clamps a video node's requested length to the 4–30 s window every route accepts. */
+export function clampVideoSeconds(seconds: number): number {
+  return Math.max(4, Math.min(30, Math.round(seconds)));
+}
+
 /**
- * Pure server-equivalent quote engine. Evaluates exact final execution routes and
- * integer weightedMs totals, surfacing route escalations (e.g. fast -> omni) explicitly.
+ * Pure planner shared by the offline simulator and the SQLite BFF. Resolves the exact execution
+ * route for every selected node, surfacing automatic route changes (e.g. fast -> omni) with a
+ * reason, and validates timeline trims, transitions and enhancement ratios up front.
  */
-export function evaluateBatchQuote(params: {
+export function planBatch(params: {
   graph: CanvasGraph;
   nodeIds: string[];
-  tenantId: string;
   enhanceSpecs?: Record<string, StandaloneEnhanceSpec>;
   artifactMetadata?: Record<string, ResolvedArtifactMetadata>;
   capabilities?: GatewayCapabilities;
-  now?: number;
-  ttlMs?: number;
-}): { ok: true; quote: ServerQuote } | { ok: false; error: QuoteError } {
+}): { ok: true; plan: BatchPlan } | { ok: false; error: PlanError } {
   const capabilities = params.capabilities ?? DEFAULT_CAPABILITIES;
-  const now = params.now ?? Date.now();
-  const ttlMs = params.ttlMs ?? 10 * 60 * 1000;
   const uniqueIds = [...new Set(params.nodeIds)];
 
   if (uniqueIds.length === 0) {
@@ -379,7 +335,7 @@ export function evaluateBatchQuote(params: {
   }
 
   const nodeMap = new Map(params.graph.nodes.map((n) => [n.id, n]));
-  const items: QuoteLineItem[] = [];
+  const items: PlannedJob[] = [];
 
   for (const nodeId of uniqueIds) {
     const node = nodeMap.get(nodeId);
@@ -401,7 +357,6 @@ export function evaluateBatchQuote(params: {
       if (!capabilities.routes[resolvedRoute]) {
         return { ok: false, error: { code: "ROUTE_UNAVAILABLE", nodeId, message: `路由 ${resolvedRoute} 当前不可用。` } };
       }
-      const wms = hasRef ? IMAGE_REF_WEIGHTED_MS : IMAGE_TEXT_WEIGHTED_MS;
       items.push({
         nodeId: node.id,
         nodeAlias: node.alias,
@@ -411,18 +366,10 @@ export function evaluateBatchQuote(params: {
         resolvedRoute,
         resolvedModel: "minimax-h3-image",
         routeChanged: false,
-        routeChangeReason: hasRef ? "带参考图，走参考图重绘（0.10 支/张）" : undefined,
+        routeChangeReason: hasRef ? "带参考图，走参考图重绘" : undefined,
         inputDigest,
-        baseWeightedMs: wms,
-        enhanceWeightedMs: 0,
-        totalWeightedMs: wms,
-        feeBreakdown: [
-          {
-            feeKind: "image",
-            label: hasRef ? `高清参考重绘 (${cfg.ratio})` : `高清文生图 (${cfg.ratio})`,
-            weightedMs: wms,
-          },
-        ],
+        aspectRatio: cfg.ratio,
+        enhanceMode: "none",
       });
       continue;
     }
@@ -432,8 +379,8 @@ export function evaluateBatchQuote(params: {
       const standaloneSpec = params.enhanceSpecs?.[node.id];
 
       // Standalone enhance-only retry on an existing immutable original artifact (NEVER regenerates base video!)
-      // Codex P0-3: Strictly price & validate from the immutable source artifact's actual duration & aspectRatio,
-      // NEVER from the editable draft node config!
+      // Validates against the immutable source artifact's actual duration & aspectRatio,
+      // NEVER the editable draft node config.
       if (standaloneSpec) {
         if (!standaloneSpec.sourceArtifactId?.trim()) {
           return {
@@ -459,7 +406,7 @@ export function evaluateBatchQuote(params: {
             error: {
               code: "MISSING_SOURCE_METADATA",
               nodeId: node.id,
-              message: `原片产物 (${standaloneSpec.sourceArtifactId}) 缺少真实时长或画幅元数据，拒绝按草稿参数计价；请先补齐源片信息或重新生成原片。`,
+              message: `原片产物 (${standaloneSpec.sourceArtifactId}) 缺少真实时长或画幅元数据，无法按草稿参数精修；请先补齐源片信息或重新生成原片。`,
             },
           };
         }
@@ -472,9 +419,6 @@ export function evaluateBatchQuote(params: {
         );
         if (enhanceErr) return { ok: false, error: enhanceErr };
 
-        const billedMs = Math.round(sourceMeta.durationSec * 1000);
-        const enhRate = STANDALONE_ENHANCE_MS_PER_SEC[standaloneSpec.enhanceMode] ?? 0;
-        const enhWms = Math.round((billedMs * enhRate) / 1000);
         const enhDigest = stableDigest({
           op: "standalone_enhance",
           sourceArtifactId: standaloneSpec.sourceArtifactId,
@@ -495,22 +439,13 @@ export function evaluateBatchQuote(params: {
           resolvedModel: capabilities.enhance.modelName,
           routeChanged: draftDiffers,
           routeChangeReason: draftDiffers
-            ? `已锁定原片实际规格 ${sourceMeta.durationSec}s · ${sourceMeta.aspectRatio} 计费（草稿已改为 ${cfg.seconds}s · ${cfg.ratio}，如需精修新版请先重生成原片）`
+            ? `已锁定原片实际规格 ${sourceMeta.durationSec}s · ${sourceMeta.aspectRatio} 精修（草稿已改为 ${cfg.seconds}s · ${cfg.ratio}，如需精修新版请先重生成原片）`
             : `基于现有不可变原片 (${standaloneSpec.sourceArtifactId} · ${sourceMeta.durationSec}s · ${sourceMeta.aspectRatio}) 单独补精修，不重新生成原片`,
           inputDigest: enhDigest,
           sourceArtifactId: standaloneSpec.sourceArtifactId,
           durationSec: sourceMeta.durationSec,
           aspectRatio: sourceMeta.aspectRatio,
-          baseWeightedMs: 0,
-          enhanceWeightedMs: enhWms,
-          totalWeightedMs: enhWms,
-          feeBreakdown: [
-            {
-              feeKind: "enhance",
-              label: `独立精修 ${capabilities.enhance.modelName} (${standaloneSpec.enhanceMode} · 原片实际 ${sourceMeta.durationSec}s · 保留原片)`,
-              weightedMs: enhWms,
-            },
-          ],
+          enhanceMode: standaloneSpec.enhanceMode,
         });
         continue;
       }
@@ -520,7 +455,7 @@ export function evaluateBatchQuote(params: {
       const hasSingleFirstFrameOnly = inputs.hasFirstFrame && !inputs.hasLastFrame && !inputs.hasSourceAudio;
       const hasMediaControl = hasFl2va || inputs.hasSourceAudio;
 
-      // Hard guard from Codex audit: never allow reference_images + first/last frame together
+      // Hard guard: never allow reference_images + first/last frame together
       if (inputs.referenceCount > 0 && hasFl2va) {
         return {
           ok: false,
@@ -554,35 +489,35 @@ export function evaluateBatchQuote(params: {
       if (inputs.referenceCount > 0 || requestedRoute === "ref") {
         resolvedRoute = "ref";
         routeChanged = requestedRoute !== "ref";
-        routeChangeReason = "已启用 v1.7.0 Ref2VA 多主体锁角色（强制 R=1 防分身 + 棚级音频，2.0×）";
+        routeChangeReason = "已启用 v1.7.0 Ref2VA 多主体锁角色（强制 R=1 防分身 + 棚级音频）";
       } else if (hasLegacyOmniOnly && requestedRoute !== "omni") {
         resolvedRoute = "omni";
         routeChanged = true;
         const triggers: string[] = [];
         if (inputs.hasLastFrame) triggers.push("首尾帧");
         if (inputs.hasSourceAudio) triggers.push("锁定源音频");
-        routeChangeReason = `已接入${triggers.join("与")}，自动切换为 omni 全能通道（6.0×）`;
+        routeChangeReason = `已接入${triggers.join("与")}，自动切换为 omni 全能通道`;
       } else if (hasSingleFirstFrameOnly && requestedRoute !== "omni") {
         if (capabilities.v170Features?.earlyBlendF0Pin) {
-          // v1.7.0 Early-Blend F0-Pin handles single-frame I2V directly without 6.0x omni escalation!
+          // v1.7.0 Early-Blend F0-Pin handles single-frame I2V directly without switching to omni.
           routeChanged = false;
-          routeChangeReason = "已启用 v1.7.0 Early-Blend F0-Pin 首帧锁定（SSIM 0.99），保留原档位免升级 omni";
+          routeChangeReason = "已启用 v1.7.0 Early-Blend F0-Pin 首帧锁定（SSIM 0.99），保留原档位无需切换 omni";
         } else {
           resolvedRoute = "omni";
           routeChanged = true;
-          routeChangeReason = "已接入首尾帧，自动切换为 omni 全能通道（6.0×）";
+          routeChangeReason = "已接入首尾帧，自动切换为 omni 全能通道";
         }
       } else if (hasMediaControl && requestedRoute !== "omni") {
         resolvedRoute = "omni";
         routeChanged = true;
-        routeChangeReason = "已接入媒体控制信号，自动切换为 omni 全能通道（6.0×）";
+        routeChangeReason = "已接入媒体控制信号，自动切换为 omni 全能通道";
       }
 
       if (resolvedRoute === "looped" && !capabilities.routes.looped) {
         if (capabilities.routes.cinema) {
           resolvedRoute = "cinema";
           routeChanged = true;
-          routeChangeReason = "当前节点未单独挂载 looped 路由，自动回落至 cinema 档位（1.8×）";
+          routeChangeReason = "当前节点未单独挂载 looped 路由，自动回落至 cinema 档位";
         } else {
           return { ok: false, error: { code: "ROUTE_UNAVAILABLE", nodeId, message: "路由 looped 当前不可用。" } };
         }
@@ -590,26 +525,6 @@ export function evaluateBatchQuote(params: {
 
       if (!capabilities.routes[resolvedRoute]) {
         return { ok: false, error: { code: "ROUTE_UNAVAILABLE", nodeId, message: `路由 ${resolvedRoute} 当前不可用。` } };
-      }
-
-      const sec = Math.max(4, Math.min(30, Math.round(cfg.seconds)));
-      const rateKey = resolvedRoute === "omni" && cfg.resolution === "540p" ? "omni_544p" : resolvedRoute;
-      const baseWms = sec * (ROUTE_MS_PER_SEC[rateKey] ?? 1_000);
-      const enhWms = sec * (INLINE_ENHANCE_MS_PER_SEC[cfg.inlineEnhance] ?? 0);
-
-      const feeBreakdown: QuoteLineItem["feeBreakdown"] = [
-        {
-          feeKind: "video_base",
-          label: `${resolvedRoute} 视频 ${sec}s (${cfg.resolution} ${cfg.ratio})`,
-          weightedMs: baseWms,
-        },
-      ];
-      if (enhWms > 0) {
-        feeBreakdown.push({
-          feeKind: "enhance",
-          label: `内联 ${capabilities.enhance.modelName} (${cfg.inlineEnhance})`,
-          weightedMs: enhWms,
-        });
       }
 
       items.push({
@@ -623,12 +538,9 @@ export function evaluateBatchQuote(params: {
         routeChanged,
         routeChangeReason,
         inputDigest,
-        durationSec: sec,
+        durationSec: clampVideoSeconds(cfg.seconds),
         aspectRatio: cfg.ratio,
-        baseWeightedMs: baseWms,
-        enhanceWeightedMs: enhWms,
-        totalWeightedMs: baseWms + enhWms,
-        feeBreakdown,
+        enhanceMode: cfg.inlineEnhance,
       });
       continue;
     }
@@ -642,7 +554,7 @@ export function evaluateBatchQuote(params: {
           error: {
             code: "EMPTY_TIMELINE",
             nodeId: node.id,
-            message: "时间线为空，请先添加至少 1 段可用视频片段再询价合片或精修。",
+            message: "时间线为空，请先添加至少 1 段可用视频片段再合片或精修。",
           },
         };
       }
@@ -662,7 +574,7 @@ export function evaluateBatchQuote(params: {
             error: {
               code: "MISSING_SOURCE_CLIP",
               nodeId: node.id,
-              message: `时间线片段「${clip.label}」引用的源节点 (${clip.sourceNodeId}) 不存在或已删除，无法询价。`,
+              message: `时间线片段「${clip.label}」引用的源节点 (${clip.sourceNodeId}) 不存在或已删除，无法合片。`,
             },
           };
         }
@@ -675,7 +587,7 @@ export function evaluateBatchQuote(params: {
           typeof selectedArtifactMeta?.durationSec === "number" && selectedArtifactMeta.durationSec > 0
             ? selectedArtifactMeta.durationSec
             : srcNode.kind === "video"
-              ? Math.max(4, Math.min(30, Math.round((srcNode.config as VideoNodeConfig).seconds)))
+              ? clampVideoSeconds((srcNode.config as VideoNodeConfig).seconds)
               : 30;
         if (
           !Number.isFinite(clip.trimStartSec) ||
@@ -689,12 +601,12 @@ export function evaluateBatchQuote(params: {
             error: {
               code: "INVALID_TIMELINE_CLIP",
               nodeId: node.id,
-              message: `片段「${clip.label}」裁点 [${clip.trimStartSec}s–${clip.trimEndSec}s] 非法或超出片源实际时长 (${sourceMaxSec}s)，请修正后再询价。`,
+              message: `片段「${clip.label}」裁点 [${clip.trimStartSec}s–${clip.trimEndSec}s] 非法或超出片源实际时长 (${sourceMaxSec}s)，请修正后再合片。`,
             },
           };
         }
 
-        // Verify enhanced variant actually exists before permitting merge/enhance quote
+        // Verify enhanced variant actually exists before permitting merge/enhance
         if (clip.artifactVariant === "enhanced") {
           const hasEnhancedAsset =
             selectedArtifactMeta?.variant === "enhanced" ||
@@ -768,61 +680,43 @@ export function evaluateBatchQuote(params: {
 
       const ratioList = [...derivedRatios];
       if (cfg.enhanceMode !== "none") {
-        // Validate EVERY derived ratio against capabilities.enhance.verifiedRatios (fixes P0 #6!)
+        // Validate EVERY derived ratio against capabilities.enhance.verifiedRatios
         for (const r of ratioList) {
           const enhanceErr = validateEnhanceRatio(cfg.enhanceMode, r, capabilities, node.id);
           if (enhanceErr) return { ok: false, error: enhanceErr };
         }
       }
 
-      // Bill post-merge enhance strictly on exact rendered output duration (e.g., 3x5s - 2x0.5s = 14s = 336 frames @ 24fps)
+      // Exact rendered output duration (e.g., 3x5s - 2x0.5s = 14s = 336 frames @ 24fps)
       const outputRenderedSec = Math.max(0.5, Number((inputTotalSec - overlapTotalSec).toFixed(3)));
       const outputFrames = Math.round(outputRenderedSec * cfg.targetFps);
-      const billedOutputMs = Math.round(outputRenderedSec * 1000);
-      // Integer weightedMs: (billedOutputMs * ratePerSec) / 1000 — exact integer for 0.5s increments!
-      const enhRatePerSec = STANDALONE_ENHANCE_MS_PER_SEC[cfg.enhanceMode] ?? 0;
-      const enhWms = cfg.enhanceMode === "none" ? 0 : Math.round((billedOutputMs * enhRatePerSec) / 1000);
+      const withEnhance = cfg.enhanceMode !== "none";
 
       const mixedRatioNote =
         ratioList.length > 1
           ? `检测到混合画幅（${ratioList.join(" / ")}），合片将统一居中适配首个画幅 ${ratioList[0]}`
           : undefined;
 
-      const feeBreakdown: QuoteLineItem["feeBreakdown"] = [
-        {
-          feeKind: "merge",
-          label: `多段叠化合片（输入 ${inputTotalSec.toFixed(1)}s → 输出 ${outputRenderedSec.toFixed(1)}s / ${outputFrames} 帧 @ ${cfg.targetFps}fps）`,
-          weightedMs: 0,
-        },
-      ];
-      if (enhWms > 0) {
-        feeBreakdown.push({
-          feeKind: "enhance",
-          label: `独立精修 ${capabilities.enhance.modelName} (${cfg.enhanceMode} · 按输出 ${outputRenderedSec.toFixed(1)}s 计费)`,
-          weightedMs: enhWms,
-        });
-      }
       items.push({
         nodeId: node.id,
         nodeAlias: node.alias,
         nodeTitle: node.title,
-        op: enhWms > 0 ? "enhance" : "merge",
+        op: withEnhance ? "enhance" : "merge",
         requestedRoute: "master",
-        resolvedRoute: enhWms > 0 ? "master+enhance" : "master",
-        resolvedModel: enhWms > 0 ? capabilities.enhance.modelName : "ffmpeg-merge",
+        resolvedRoute: withEnhance ? "master+enhance" : "master",
+        resolvedModel: withEnhance ? capabilities.enhance.modelName : "ffmpeg-merge",
         routeChanged: Boolean(mixedRatioNote),
         routeChangeReason: mixedRatioNote,
         inputDigest,
-        baseWeightedMs: 0,
-        enhanceWeightedMs: enhWms,
-        totalWeightedMs: enhWms,
+        durationSec: outputRenderedSec,
+        aspectRatio: ratioList[0],
+        enhanceMode: cfg.enhanceMode,
         durationNote: {
           inputTotalSec,
           outputRenderedSec,
           outputFrames,
           derivedRatios: ratioList,
         },
-        feeBreakdown,
       });
       continue;
     }
@@ -837,47 +731,12 @@ export function evaluateBatchQuote(params: {
     };
   }
 
-  // Sum strictly in exact integers before formatting display units
-  const totalWeightedMs = items.reduce((sum, item) => sum + item.totalWeightedMs, 0);
-  const expiresAt = now + ttlMs;
-  const nonce =
-    typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
-      ? crypto.randomUUID().replace(/-/g, "").slice(0, 12)
-      : Math.random().toString(36).slice(2, 12);
-  const quoteId =
-    "qt_" + stableDigest({ now, nonce, tenantId: params.tenantId, items: items.map((i) => i.inputDigest) });
-  const quoteToken =
-    "qtok_" +
-    stableDigest({
-      quoteId,
-      tenantId: params.tenantId,
-      projectId: params.graph.projectId,
-      contentRevision: params.graph.contentRevision,
-      priceVersion: capabilities.priceVersion,
-      totalWeightedMs,
-      expiresAt,
-      items: items.map((i) => ({
-        nodeId: i.nodeId,
-        inputDigest: i.inputDigest,
-        resolvedRoute: i.resolvedRoute,
-        totalWeightedMs: i.totalWeightedMs,
-      })),
-    });
-
   return {
     ok: true,
-    quote: {
-      quoteId,
-      tenantId: params.tenantId,
+    plan: {
       projectId: params.graph.projectId,
       contentRevision: params.graph.contentRevision,
-      priceVersion: capabilities.priceVersion,
       items,
-      totalWeightedMs,
-      displayUnits: formatUnits(totalWeightedMs, 2),
-      createdAt: now,
-      expiresAt,
-      quoteToken,
     },
   };
 }

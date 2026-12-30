@@ -97,7 +97,6 @@ describe("Import hardening: untrusted .deer.json / .deer.zip", () => {
         {
           meta: {
             artifactId: "art_roundtrip_1",
-            ownerTenantId: "tenant_alpha",
             variant: "orig",
             mediaKind: "image",
             mimeType: "image/png",

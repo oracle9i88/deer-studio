@@ -32,11 +32,11 @@ const wireAudioTrackSchema = z.looseObject({
 });
 
 /**
- * Structural validation for canvas graphs posted to the BFF (`/api/quote`, `/api/batches`).
+ * Structural validation for canvas graphs posted to the BFF (`/api/batches`).
  *
  * It checks only the shape of the fields the server reads (so malformed bodies get a 400
- * instead of crashing the ledger with a 500). Unknown fields pass through unchanged, and
- * value-range rules stay in the pricing/ledger code, so newer clients keep working.
+ * instead of crashing the task store with a 500). Unknown fields pass through unchanged, and
+ * value-range rules stay in the routing planner, so newer clients keep working.
  */
 export const canvasGraphWireSchema = z.looseObject({
   projectId: z.string().min(1).max(200),

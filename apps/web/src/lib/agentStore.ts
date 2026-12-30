@@ -6,17 +6,12 @@ import {
 } from "@deer-studio/core";
 import { studioDb } from "./db";
 
-function customAgentsMetaKey(tenantId: string): string {
-  return `custom_agents_v1::${tenantId}`;
-}
+const CUSTOM_AGENTS_META_KEY = "custom_agents_v1";
+const ACTIVE_AGENT_META_KEY = "active_agent_id_v1";
 
-function activeAgentMetaKey(tenantId: string): string {
-  return `active_agent_id_v1::${tenantId}`;
-}
-
-export async function loadCustomAgents(tenantId: string): Promise<AgentPack[]> {
+export async function loadCustomAgents(): Promise<AgentPack[]> {
   try {
-    const row = await studioDb.meta.get(customAgentsMetaKey(tenantId));
+    const row = await studioDb.meta.get(CUSTOM_AGENTS_META_KEY);
     if (!row || !Array.isArray(row.value)) return [];
     const valid: AgentPack[] = [];
     for (const item of row.value) {
@@ -31,12 +26,12 @@ export async function loadCustomAgents(tenantId: string): Promise<AgentPack[]> {
   }
 }
 
-export async function saveCustomAgents(tenantId: string, agents: AgentPack[]): Promise<boolean> {
+export async function saveCustomAgents(agents: AgentPack[]): Promise<boolean> {
   try {
     const clean = agents.filter((a) => !BUILTIN_AGENT_IDS.has(a.id)).slice(0, 50);
     const now = Date.now();
     await studioDb.meta.put({
-      key: customAgentsMetaKey(tenantId),
+      key: CUSTOM_AGENTS_META_KEY,
       value: clean,
       updatedAt: now,
     });
@@ -46,9 +41,9 @@ export async function saveCustomAgents(tenantId: string, agents: AgentPack[]): P
   }
 }
 
-export async function loadActiveAgentId(tenantId: string): Promise<string> {
+export async function loadActiveAgentId(): Promise<string> {
   try {
-    const row = await studioDb.meta.get(activeAgentMetaKey(tenantId));
+    const row = await studioDb.meta.get(ACTIVE_AGENT_META_KEY);
     if (row && typeof row.value === "string" && row.value.trim()) {
       return row.value.trim();
     }
@@ -58,10 +53,10 @@ export async function loadActiveAgentId(tenantId: string): Promise<string> {
   return BUILTIN_AGENT_PACKS[0]!.id;
 }
 
-export async function saveActiveAgentId(tenantId: string, agentId: string): Promise<void> {
+export async function saveActiveAgentId(agentId: string): Promise<void> {
   try {
     await studioDb.meta.put({
-      key: activeAgentMetaKey(tenantId),
+      key: ACTIVE_AGENT_META_KEY,
       value: agentId,
       updatedAt: Date.now(),
     });
