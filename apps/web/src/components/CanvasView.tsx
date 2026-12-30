@@ -84,9 +84,10 @@ const StudioNodeCard = memo(({ data, selected }: NodeProps<Node<StudioFlowNodeDa
       )}
       {node.kind === "video" && (
         <>
-          <Handle type="target" position={Position.Left} id="firstFrame" style={{ top: "24%" }} title="首帧 (FL2VA)" />
-          <Handle type="target" position={Position.Left} id="lastFrame" style={{ top: "48%" }} title="尾帧 (FL2VA)" />
-          <Handle type="target" position={Position.Left} id="camera" style={{ top: "70%" }} title="摄影机参数" />
+          <Handle type="target" position={Position.Left} id="firstFrame" style={{ top: "18%" }} title="首帧 (I2V / F0-Pin)" />
+          <Handle type="target" position={Position.Left} id="lastFrame" style={{ top: "36%" }} title="尾帧 (FL2VA)" />
+          <Handle type="target" position={Position.Left} id="reference" style={{ top: "54%" }} title="多主体参考 (v1.7.0 Ref2VA)" />
+          <Handle type="target" position={Position.Left} id="camera" style={{ top: "72%" }} title="摄影机参数" />
           <Handle type="target" position={Position.Left} id="sourceAudio" style={{ top: "88%" }} title="锁定源音频" />
         </>
       )}

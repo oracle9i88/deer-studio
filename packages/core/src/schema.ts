@@ -29,7 +29,7 @@ export type ProductionStage =
   | "master";
 
 export type AspectRatio = "16:9" | "9:16" | "1:1" | "4:3" | "3:4" | "21:9";
-export type VideoTier = "fast" | "cinema" | "omni";
+export type VideoTier = "fast" | "cinema" | "looped" | "ref" | "omni";
 export type EnhanceMode = "none" | "1080p_master" | "2k" | "4k";
 export type ArtifactVariant = "orig" | "enhanced";
 
@@ -106,6 +106,12 @@ export interface VideoNodeConfig {
   inlineEnhance: EnhanceMode;
   targetFps: 24 | 25;
   autoAntiBlur: boolean;
+  /** v1.7.0 Early-Blend F0-Pin single-frame I2V lock (default true when firstFrame connected). */
+  lockFirstFrame?: boolean;
+  /** v1.7.0 Phase-2 Clean-Audio KV Tail (-48 dB studio floor, default true). */
+  cleanAudioTail?: boolean;
+  /** v1.7.0 Zero-blur temporal HF micro-grain stabilizer (default true). */
+  grainStabilize?: boolean;
   seed?: number;
 }
 
@@ -270,8 +276,17 @@ export interface GatewayCapabilities {
   routes: {
     fast: boolean;
     cinema: boolean;
+    looped?: boolean;
     omni: boolean;
     ref: boolean;
+  };
+  v170Features?: {
+    enabled: boolean;
+    cleanAudioKvTail: boolean;
+    earlyBlendF0Pin: boolean;
+    ref2vaMultiRef: boolean;
+    signageTextR1Guard: boolean;
+    grainStabilize: boolean;
   };
   disallowedCombinations: Array<{
     code: string;

@@ -22,9 +22,10 @@ export const PRICE_VERSION = "2026-12-26.v1.7-integer-wms" as const;
 export const ROUTE_MS_PER_SEC: Record<string, number> = {
   fast: 1_000,
   cinema: 1_800,
+  looped: 2_200,
   omni: 6_000,
   omni_544p: 3_500,
-  ref: 4_500,
+  ref: 2_000,
 };
 
 /** Exact integer extra weightedMs per second for inline SeedVR2 enhancement. */
@@ -70,6 +71,40 @@ export const DEFAULT_CAPABILITIES: GatewayCapabilities = {
   },
   artifactTtlHours: 72,
   priceVersion: PRICE_VERSION,
+};
+
+/** v1.7.0 4×910B1 Looped-H3 TP4 live capability profile (unlocked when connected to h3_omni_gateway v1.7.0). */
+export const V170_CAPABILITIES: GatewayCapabilities = {
+  version: "1.7.0",
+  routes: {
+    fast: true,
+    cinema: true,
+    looped: true,
+    omni: true,
+    ref: true,
+  },
+  v170Features: {
+    enabled: true,
+    cleanAudioKvTail: true,
+    earlyBlendF0Pin: true,
+    ref2vaMultiRef: true,
+    signageTextR1Guard: true,
+    grainStabilize: true,
+  },
+  disallowedCombinations: [
+    {
+      code: "DISALLOWED_REF_PLUS_FL2VA",
+      reason: "暂不支持主体参考(ref)与首尾帧(FL2VA)同时混传，请仅保留一种参考输入。",
+    },
+  ],
+  enhance: {
+    enabled: true,
+    modelName: "SeedVR2-7B-Sharp",
+    maxUploadMiB: 50,
+    verifiedRatios: ["16:9"],
+  },
+  artifactTtlHours: 72,
+  priceVersion: "2026-12-28.v1.7.0",
 };
 
 export interface StandaloneEnhanceSpec {
@@ -357,7 +392,12 @@ export function evaluateBatchQuote(params: {
     if (node.kind === "image") {
       const cfg = node.config as ImageNodeConfig;
       const hasRef = inputs.referenceCount > 0;
-      const resolvedRoute = hasRef ? "omni" : "fast";
+      const resolvedRoute =
+        hasRef && !capabilities.routes.omni && capabilities.v170Features?.enabled
+          ? "fast"
+          : hasRef
+            ? "omni"
+            : "fast";
       if (!capabilities.routes[resolvedRoute]) {
         return { ok: false, error: { code: "ROUTE_UNAVAILABLE", nodeId, message: `路由 ${resolvedRoute} 当前不可用。` } };
       }
@@ -476,6 +516,8 @@ export function evaluateBatchQuote(params: {
       }
 
       const hasFl2va = inputs.hasFirstFrame || inputs.hasLastFrame;
+      const hasLegacyOmniOnly = inputs.hasLastFrame || inputs.hasSourceAudio;
+      const hasSingleFirstFrameOnly = inputs.hasFirstFrame && !inputs.hasLastFrame && !inputs.hasSourceAudio;
       const hasMediaControl = hasFl2va || inputs.hasSourceAudio;
 
       // Hard guard from Codex audit: never allow reference_images + first/last frame together
@@ -490,7 +532,7 @@ export function evaluateBatchQuote(params: {
         };
       }
 
-      if (inputs.referenceCount > 0 && !capabilities.routes.ref) {
+      if ((inputs.referenceCount > 0 || cfg.requestedTier === "ref") && !capabilities.routes.ref) {
         return {
           ok: false,
           error: {
@@ -505,17 +547,45 @@ export function evaluateBatchQuote(params: {
       if (enhanceErr) return { ok: false, error: enhanceErr };
 
       const requestedRoute = cfg.requestedTier;
-      let resolvedRoute: "fast" | "cinema" | "omni" = requestedRoute;
+      let resolvedRoute: "fast" | "cinema" | "looped" | "ref" | "omni" = requestedRoute;
       let routeChanged = false;
       let routeChangeReason: string | undefined;
 
-      if (hasMediaControl && requestedRoute !== "omni") {
+      if (inputs.referenceCount > 0 || requestedRoute === "ref") {
+        resolvedRoute = "ref";
+        routeChanged = requestedRoute !== "ref";
+        routeChangeReason = "已启用 v1.7.0 Ref2VA 多主体锁角色（强制 R=1 防分身 + 棚级音频，2.0×）";
+      } else if (hasLegacyOmniOnly && requestedRoute !== "omni") {
         resolvedRoute = "omni";
         routeChanged = true;
         const triggers: string[] = [];
-        if (hasFl2va) triggers.push("首尾帧");
+        if (inputs.hasLastFrame) triggers.push("首尾帧");
         if (inputs.hasSourceAudio) triggers.push("锁定源音频");
         routeChangeReason = `已接入${triggers.join("与")}，自动切换为 omni 全能通道（6.0×）`;
+      } else if (hasSingleFirstFrameOnly && requestedRoute !== "omni") {
+        if (capabilities.v170Features?.earlyBlendF0Pin) {
+          // v1.7.0 Early-Blend F0-Pin handles single-frame I2V directly without 6.0x omni escalation!
+          routeChanged = false;
+          routeChangeReason = "已启用 v1.7.0 Early-Blend F0-Pin 首帧锁定（SSIM 0.99），保留原档位免升级 omni";
+        } else {
+          resolvedRoute = "omni";
+          routeChanged = true;
+          routeChangeReason = "已接入首尾帧，自动切换为 omni 全能通道（6.0×）";
+        }
+      } else if (hasMediaControl && requestedRoute !== "omni") {
+        resolvedRoute = "omni";
+        routeChanged = true;
+        routeChangeReason = "已接入媒体控制信号，自动切换为 omni 全能通道（6.0×）";
+      }
+
+      if (resolvedRoute === "looped" && !capabilities.routes.looped) {
+        if (capabilities.routes.cinema) {
+          resolvedRoute = "cinema";
+          routeChanged = true;
+          routeChangeReason = "当前节点未单独挂载 looped 路由，自动回落至 cinema 档位（1.8×）";
+        } else {
+          return { ok: false, error: { code: "ROUTE_UNAVAILABLE", nodeId, message: "路由 looped 当前不可用。" } };
+        }
       }
 
       if (!capabilities.routes[resolvedRoute]) {

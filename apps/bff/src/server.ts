@@ -1,13 +1,19 @@
+import { existsSync, readFileSync } from "node:fs";
+import { join, resolve } from "node:path";
 import { Hono, type MiddlewareHandler } from "hono";
 import { bodyLimit } from "hono/body-limit";
 import { z } from "zod";
 import {
   canvasGraphWireSchema,
   inspectApiKeySafely,
+  type AcceptedBatch,
   type CanvasGraph,
   type ChaosMode,
+  type ImageNodeConfig,
   type StandaloneEnhanceSpec,
+  type VideoNodeConfig,
 } from "@deer-studio/core";
+import type { H3UpstreamClient } from "./h3UpstreamClient";
 import { SqliteBffStore } from "./sqliteLedger";
 
 export interface BffServerOptions {
@@ -19,6 +25,10 @@ export interface BffServerOptions {
   tokenTenantMap?: Record<string, string>;
   /** Enables deterministic `/api/batches/:id/advance` endpoint in offline-mock mode ONLY. */
   allowOfflineTestHelpers?: boolean;
+  /** Optional live MiniMax-H3 Omni Gateway v1.7.0 upstream client. */
+  h3Client?: H3UpstreamClient;
+  /** Tenant-scoped local directory storing downloaded live artifacts. */
+  artifactRootDir?: string;
 }
 
 /** Largest accepted request body; matches the 8 MiB portable manifest cap. */
@@ -146,6 +156,100 @@ export function createBffApp(store: SqliteBffStore, options: BffServerOptions = 
       ? (options.tokenTenantMap ?? {})
       : (options.tokenTenantMap ?? OFFLINE_DEMO_TOKENS);
   const allowOfflineTestHelpers = mode === "production" ? false : (options.allowOfflineTestHelpers ?? true);
+  const h3Client = options.h3Client;
+  const artifactRootDir = resolve(options.artifactRootDir ?? "./data/artifacts");
+
+  const dispatchBatchToLiveH3 = (tenantId: string, graph: CanvasGraph, batch: AcceptedBatch) => {
+    if (!h3Client) return;
+    const nodeMap = new Map(graph.nodes.map((n) => [n.id, n]));
+    for (const job of batch.jobs) {
+      if (job.status === "succeeded" || job.status === "failed") continue;
+      const node = nodeMap.get(job.nodeId);
+      if (!node) continue;
+
+      void (async () => {
+        try {
+          if (job.op === "video" && node.kind === "video") {
+            const cfg = node.config as VideoNodeConfig;
+            const incoming = graph.edges.filter((e) => e.target === node.id);
+            let firstFrame: string | undefined;
+            let lastFrame: string | undefined;
+            const referenceImages: string[] = [];
+            for (const edge of incoming) {
+              const src = nodeMap.get(edge.source);
+              const url = src?.previewUrl;
+              if (!url) continue;
+              if (edge.targetHandle === "firstFrame") firstFrame = url;
+              else if (edge.targetHandle === "lastFrame") lastFrame = url;
+              else if (edge.targetHandle === "reference") referenceImages.push(url);
+            }
+            const submitted = await h3Client.submitVideo({
+              tenantId,
+              model: job.resolvedModel,
+              prompt: cfg.prompt,
+              seconds: cfg.seconds,
+              ratio: cfg.ratio,
+              resolution: cfg.resolution,
+              enhance: cfg.inlineEnhance,
+              targetFps: cfg.targetFps,
+              autoAntiBlur: cfg.autoAntiBlur,
+              lockFirstFrame: cfg.lockFirstFrame ?? true,
+              cleanAudioTail: cfg.cleanAudioTail ?? true,
+              grainStabilize: cfg.grainStabilize ?? true,
+              idempotencyKey: job.jobId,
+              seed: cfg.seed,
+              firstFrame,
+              lastFrame,
+              referenceImages: referenceImages.length > 0 ? referenceImages : undefined,
+            });
+            const completed = await h3Client.waitForVideoCompletion(tenantId, submitted.id);
+            const artifactId = `art_h3_${completed.id}`;
+            const destPath = join(artifactRootDir, tenantId, `${artifactId}.mp4`);
+            await h3Client.downloadVideoToFile(tenantId, completed.id, destPath);
+            store.settleLiveJob({
+              tenantId,
+              batchId: batch.batchId,
+              jobId: job.jobId,
+              upstreamId: completed.id,
+              artifactId,
+              mediaKind: "video",
+              previewUrl: `/api/artifacts/${encodeURIComponent(artifactId)}/content`,
+              durationSec: cfg.seconds,
+              aspectRatio: cfg.ratio,
+            });
+          } else if (job.op === "image" && node.kind === "image") {
+            const cfg = node.config as ImageNodeConfig;
+            const artifactId = `art_img_${job.jobId}`;
+            const destPath = join(artifactRootDir, tenantId, `${artifactId}.png`);
+            await h3Client.generateImageToFile({
+              tenantId,
+              prompt: cfg.prompt,
+              ratio: cfg.ratio,
+              seed: cfg.seed,
+              destPath,
+            });
+            store.settleLiveJob({
+              tenantId,
+              batchId: batch.batchId,
+              jobId: job.jobId,
+              upstreamId: `img_${job.jobId}`,
+              artifactId,
+              mediaKind: "image",
+              previewUrl: `/api/artifacts/${encodeURIComponent(artifactId)}/content`,
+              aspectRatio: cfg.ratio,
+            });
+          }
+        } catch (err) {
+          store.failLiveJob({
+            tenantId,
+            batchId: batch.batchId,
+            jobId: job.jobId,
+            errorMessage: err instanceof Error ? err.message : String(err),
+          });
+        }
+      })();
+    }
+  };
 
   const app = new Hono<BffEnv>();
 
@@ -226,7 +330,33 @@ export function createBffApp(store: SqliteBffStore, options: BffServerOptions = 
   app.use("/api/jobs/resolve", requireTenant);
   app.use("/api/merge/jobs", requireTenant);
   app.use("/api/merge/jobs/*", requireTenant);
+  app.use("/api/artifacts/*", requireTenant);
   app.use("/api/providers/verify", requireTenant);
+
+  app.get("/api/artifacts/:artifactId/content", (c) => {
+    const tenantId = c.get("tenantId");
+    const artifactId = c.req.param("artifactId");
+    if (!/^[A-Za-z0-9_.-]+$/.test(artifactId)) {
+      return c.json({ ok: false, code: "MEDIA_UNAVAILABLE", message: "所选素材不可用或无权访问。" }, 404);
+    }
+    const owner = store.getArtifactOwner(tenantId, artifactId);
+    if (!owner) {
+      return c.json({ ok: false, code: "MEDIA_UNAVAILABLE", message: "所选素材不可用或无权访问。" }, 404);
+    }
+    const ext = owner.mediaKind === "image" ? "png" : "mp4";
+    const filePath = join(artifactRootDir, tenantId, `${artifactId}.${ext}`);
+    if (!existsSync(filePath)) {
+      return c.json({ ok: false, code: "MEDIA_UNAVAILABLE", message: "素材文件暂不可用。" }, 404);
+    }
+    const bytes = readFileSync(filePath);
+    return new Response(bytes, {
+      status: 200,
+      headers: {
+        "Content-Type": owner.mediaKind === "image" ? "image/png" : "video/mp4",
+        "Cache-Control": "private, max-age=3600",
+      },
+    });
+  });
 
   app.get("/api/usage", (c) => {
     const tenantId = c.get("tenantId");
@@ -311,6 +441,9 @@ export function createBffApp(store: SqliteBffStore, options: BffServerOptions = 
     if (!res.ok) {
       const httpStatus = res.error.code === "RECEIPT_DROPPED_SIMULATED" ? 503 : res.error.status;
       return c.json({ ok: false, error: res.error }, httpStatus);
+    }
+    if (h3Client) {
+      dispatchBatchToLiveH3(tenantId, parsed.data.graph as unknown as CanvasGraph, res.batch);
     }
     return c.json({ ok: true, batch: res.batch }, 201);
   });

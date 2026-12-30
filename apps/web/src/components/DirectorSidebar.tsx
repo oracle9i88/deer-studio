@@ -533,9 +533,11 @@ export const DirectorSidebar: React.FC<{ forcedTab?: "director" | "inspector" | 
                           }
                           className="w-full rounded-md bg-[#161d1a] border border-[#242f2a] px-2.5 py-2 text-[14px] text-[#f1f4f2]"
                         >
-                          <option value="fast">高清均衡 (1.0×)</option>
-                          <option value="cinema">电影旗舰 (1.8×)</option>
-                          <option value="omni">全能首尾帧 (6.0×)</option>
+                          <option value="fast">高清极速 (R=1 · 1.0×)</option>
+                          <option value="cinema">电影均衡 (R=2 · 1.8×)</option>
+                          <option value="looped">旗舰递归 (R=3 · 2.2×)</option>
+                          <option value="ref">多主体参考 (Ref2VA · 2.0×)</option>
+                          <option value="omni">全能首尾帧 (FL2VA · 6.0×)</option>
                         </select>
                       </label>
                       <label className="block space-y-1">

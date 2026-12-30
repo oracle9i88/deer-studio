@@ -2325,4 +2325,145 @@ export class SqliteBffStore {
 
     return tx.immediate();
   }
+
+  /** Tenant-scoped artifact ownership lookup for live media serving (prevents cross-tenant leak). */
+  getArtifactOwner(
+    tenantId: string,
+    artifactId: string,
+  ): { artifactId: string; mediaKind: string; variant: string; url: string; label: string } | null {
+    const row = this.db
+      .query<
+        { artifact_id: string; media_kind: string; variant: string; url: string; label: string },
+        [string, string]
+      >(
+        `SELECT artifact_id, media_kind, variant, url, label
+         FROM artifact_owners WHERE artifact_id = ? AND tenant_id = ?`,
+      )
+      .get(artifactId, tenantId);
+    if (!row) return null;
+    return {
+      artifactId: row.artifact_id,
+      mediaKind: row.media_kind,
+      variant: row.variant,
+      url: row.url,
+      label: row.label,
+    };
+  }
+
+  /**
+   * Atomically records a completed live upstream H3 v1.7.0 job, registers tenant-owned artifact,
+   * and settles all reserved fees using the identical exclusive terminal ledger invariant.
+   */
+  settleLiveJob(params: {
+    tenantId: string;
+    batchId: string;
+    jobId: string;
+    upstreamId: string;
+    artifactId: string;
+    mediaKind: "image" | "video";
+    previewUrl: string;
+    durationSec?: number | null;
+    aspectRatio?: string | null;
+    label?: string;
+    now?: number;
+  }): AcceptedBatch | null {
+    const now = params.now ?? Date.now();
+    const tx = this.db.transaction((): AcceptedBatch | null => {
+      const batch = this.hydrateBatch(params.tenantId, params.batchId);
+      if (!batch) return null;
+      const job = batch.jobs.find((j) => j.jobId === params.jobId);
+      if (!job || job.status === "succeeded" || job.status === "failed") return batch;
+
+      this.db
+        .prepare(
+          `INSERT OR REPLACE INTO artifact_owners (
+            artifact_id, tenant_id, media_kind, variant, duration_sec, aspect_ratio, source_node_id, label, url, created_at
+          ) VALUES (?, ?, ?, 'orig', ?, ?, ?, ?, ?, ?)`,
+        )
+        .run(
+          params.artifactId,
+          params.tenantId,
+          params.mediaKind,
+          params.durationSec ?? job.durationSec ?? null,
+          params.aspectRatio ?? job.aspectRatio ?? "16:9",
+          job.nodeId,
+          params.label ?? `${job.nodeAlias} 实机成片 (${params.upstreamId})`,
+          params.previewUrl,
+          now,
+        );
+
+      const updatedRsvs: FeeReservation[] = job.reservations.map((r) => {
+        this.finalizeReservation({
+          tenantId: params.tenantId,
+          batchId: params.batchId,
+          jobId: job.jobId,
+          reservationId: r.reservationId,
+          feeKind: r.feeKind,
+          weightedMs: r.weightedMs,
+          phase: "settled",
+          reason: `实机结算 · ${job.nodeAlias} (${job.resolvedRoute} · ${params.upstreamId})`,
+          now,
+        });
+        return { ...r, phase: "settled", settledAt: now };
+      });
+
+      this.db
+        .prepare(
+          `UPDATE jobs SET status = 'succeeded', upstream_id = ?, reservations_json = ?,
+           artifact_ids_json = ?, preview_urls_json = ?, error_text = NULL, updated_at = ?
+           WHERE job_id = ?`,
+        )
+        .run(
+          params.upstreamId,
+          JSON.stringify(updatedRsvs),
+          JSON.stringify({ orig: params.artifactId }),
+          JSON.stringify({ orig: params.previewUrl }),
+          now,
+          job.jobId,
+        );
+      return this.hydrateBatch(params.tenantId, params.batchId);
+    });
+    return tx.immediate();
+  }
+
+  /** Atomically marks a live upstream job failed and releases 100% of its reserved fees. */
+  failLiveJob(params: {
+    tenantId: string;
+    batchId: string;
+    jobId: string;
+    errorMessage: string;
+    now?: number;
+  }): AcceptedBatch | null {
+    const now = params.now ?? Date.now();
+    const tx = this.db.transaction((): AcceptedBatch | null => {
+      const batch = this.hydrateBatch(params.tenantId, params.batchId);
+      if (!batch) return null;
+      const job = batch.jobs.find((j) => j.jobId === params.jobId);
+      if (!job || job.status === "succeeded" || job.status === "failed") return batch;
+
+      const updatedRsvs: FeeReservation[] = job.reservations.map((r) => {
+        this.finalizeReservation({
+          tenantId: params.tenantId,
+          batchId: params.batchId,
+          jobId: job.jobId,
+          reservationId: r.reservationId,
+          feeKind: r.feeKind,
+          weightedMs: r.weightedMs,
+          phase: "released",
+          reason: `实机失败释放 · ${job.nodeAlias} (${params.errorMessage.slice(0, 120)})`,
+          now,
+        });
+        return { ...r, phase: "released", releasedAt: now };
+      });
+
+      this.db
+        .prepare(
+          `UPDATE jobs SET status = 'failed', reservations_json = ?, error_text = ?, updated_at = ?
+           WHERE job_id = ?`,
+        )
+        .run(JSON.stringify(updatedRsvs), params.errorMessage.slice(0, 400), now, job.jobId);
+      return this.hydrateBatch(params.tenantId, params.batchId);
+    });
+    return tx.immediate();
+  }
 }
