@@ -1,6 +1,10 @@
 <?xml version="1.0" encoding="utf-8"?>
+<!--
+  Only the app-private directories the app actually shares from (Capacitor Directory.Cache
+  and Directory.Data). Do not add <external-path path="."> back: it would let the FileProvider
+  hand out URIs for anything on shared external storage.
+-->
 <paths xmlns:android="http://schemas.android.com/apk/res/android">
-    <external-path name="my_images" path="." />
     <cache-path name="my_cache_images" path="." />
     <files-path name="app_files" path="." />
 </paths>

@@ -231,6 +231,21 @@ export interface ExportFileResult {
   error?: string;
 }
 
+const EXPORT_SHARE_CACHE_DIR = "deer-exports";
+
+/** Removes previous share copies from the cache; a missing directory is not an error. */
+async function purgeExportShareCache(): Promise<void> {
+  try {
+    await Filesystem.rmdir({
+      path: EXPORT_SHARE_CACHE_DIR,
+      directory: Directory.Cache,
+      recursive: true,
+    });
+  } catch {
+    // Nothing cached yet, or the cache was already cleared by the system.
+  }
+}
+
 export async function exportFileReliable(params: {
   filename: string;
   bytes: Uint8Array;
@@ -241,7 +256,7 @@ export async function exportFileReliable(params: {
   if (Capacitor.isNativePlatform()) {
     const safeName = params.filename.replace(/[^a-zA-Z0-9._-]/g, "_");
     const base64Data = uint8ArrayToBase64(params.bytes);
-    const cacheRelPath = `deer-exports/${safeName}`;
+    const cacheRelPath = `${EXPORT_SHARE_CACHE_DIR}/${safeName}`;
     const dataRelPath = `DeerStudio/${safeName}`;
 
     let cacheWritten = false;
@@ -261,7 +276,10 @@ export async function exportFileReliable(params: {
       localBackupError = e instanceof Error ? e.message : "应用内持久目录写入失败";
     }
 
-    // 2. Write cache file for Android FileProvider share
+    // 2. Write cache file for Android FileProvider share. Earlier share copies are only
+    // needed while their share sheet is open, so drop them first instead of letting every
+    // past export pile up in the cache (the durable copy lives in Directory.Data).
+    await purgeExportShareCache();
     let shareUri: string | null = null;
     try {
       await Filesystem.writeFile({

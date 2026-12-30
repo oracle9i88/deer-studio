@@ -8,3 +8,4 @@ export * from "./mockGateway";
 export * from "./keyCheck";
 export * from "./exportImport";
 export * from "./demoProject";
+export * from "./graphWire";
