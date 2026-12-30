@@ -5,16 +5,21 @@ import { resolve } from "node:path";
 
 const bffTarget = process.env.DEER_BFF_ORIGIN ?? "http://127.0.0.1:8787";
 
+const customerBetaBuild = process.env.VITE_DEER_APP_FLAVOR === "customer-beta";
+
 /**
  * Content-Security-Policy for built bundles (web preview + Android WebView).
- * It limits where images, media and fetches may load from, so an imported project can never
- * make the app contact a remote host. script-src is left alone on purpose: Capacitor's
- * Android bridge may be injected inline, and the dev server needs inline HMR scripts.
+ * Images and media may only load from the app itself, so an imported project can never make
+ * the app display or fetch remote media. Fetches are limited to the app's own BFF, except in
+ * the developer build, where the user may connect their own model provider: any https address,
+ * or a model server on this machine. The customer-beta build has no such setting and stays on
+ * 'self'. script-src is left alone on purpose: Capacitor's Android bridge may be injected
+ * inline, and the dev server needs inline HMR scripts.
  */
 const BUILD_CSP = [
   "img-src 'self' blob: data:",
   "media-src 'self' blob: data:",
-  "connect-src 'self'",
+  customerBetaBuild ? "connect-src 'self'" : "connect-src 'self' https: http://localhost:* http://127.0.0.1:*",
   "object-src 'none'",
   "base-uri 'self'",
 ].join("; ");

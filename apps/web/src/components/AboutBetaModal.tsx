@@ -6,7 +6,7 @@ import { useStudioStore } from "@/store/useStudioStore";
 
 /**
  * Clean customer-facing About / Trial Mode info modal used ONLY in Customer Beta mode.
- * Replaces EngineConfigModal so trial customers never see API keys, tenant switchers, or fault drills.
+ * Replaces EngineConfigModal so trial customers never see API keys, backend settings, or fault drills.
  */
 export const AboutBetaModal: React.FC = () => {
   const { openModal, setOpenModal } = useStudioStore();
@@ -51,7 +51,7 @@ export const AboutBetaModal: React.FC = () => {
           <div className="p-3.5 rounded-lg bg-[#14201a] border border-[#2e4c3e] space-y-1.5">
             <div className="flex items-center gap-2 text-[#6ee7b7] font-semibold">
               <CheckCircle2 className="w-4 h-4 shrink-0" />
-              <span>当前为免费离线样片体验 · 不产生任何费用</span>
+              <span>当前为离线样片体验 · 全部在本机运行</span>
             </div>
             <p className="text-[#c5d0ca]">
               无需电脑、局域网、账号或 API 密钥，开启飞行模式也可完整试用分镜编辑、时间线裁切、本地样片播放和工程包往返。

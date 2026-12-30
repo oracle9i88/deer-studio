@@ -7,51 +7,96 @@
 - **全部发布版本**：[GitHub Releases](https://github.com/oracle9i88/deer-studio/releases)
 - **系统要求**：Android 8.0+（`minSdk 26`），固定包名 `studio.deer.app.beta`，支持从 `beta.1` / `beta.2` 直接覆盖升级且保留本地工程、自定义智能体与反馈草稿。
 - **安装包 SHA-256**：`5cac84de31af6e6284217517dc89df8b43fbd3d28f63624bfef7adfd48f65488`
-- **当前版本说明**：本版为**离线样片体验版**（零扣费、无需账号或充值、飞行模式可用），新增移动端**「首页直达」工作台**与**「超级智能体」板块**（内置 6 个垂类导演智能体 + 支持从外部渠道粘贴 JSON / Markdown / 提示词或选择文件一键导入与分享）；下一阶段将接入真实云端视频生成算力。
+- **当前版本说明**：本版为**离线样片体验版**（完全免费、无需账号、飞行模式可用），新增移动端**「首页直达」工作台**与**「超级智能体」板块**（内置 6 个垂类导演智能体 + 支持从外部渠道粘贴 JSON / Markdown / 提示词或选择文件一键导入与分享）。
 
 ---
 
-> **当前里程碑**：`M2 Android 客户试用版（0.2.0-beta.3 / build 20004）` + `M1b 离线全链路联调版（Web ⇄ 本地 SQLite WAL 白名单 BFF）`（零生产集群改动、零真实计费请求、100% 独立洁净室仓库）。  
-> 显示名暂定 **Deer Studio**（中文备选：**镜次**），Android 内测固定包名 `studio.deer.app.beta`（`androidScheme: "https"`, `hostname: "localhost"` 永久固定，确保覆盖安装升级不丢本地工程、已导入智能体与反馈草稿）。
+## Deer Studio 是免费的
 
-## M2 Android 客户试用版特性（`VITE_DEER_APP_FLAVOR=customer-beta`）
+- **软件本身不收费**：没有价格、报价、审批、余额、额度、充值或账号体系，点「生成」就直接提交任务。
+- **单用户**：一台设备就是一个工作区，没有租户切换。旧版本里「内测客户 A / B」两个工作区的工程、运行记录、素材和导入的智能体，升级后会合并到同一个工作区（浏览器 IndexedDB v3、BFF SQLite v3 都会自动迁移，原有任务仍可按幂等键找回）。
+- **唯一可能花钱的是大模型 token**：在「引擎配置」里自带 Key（BYOK），预置 DeepSeek、Kimi、通义千问、智谱、硅基流动、OpenRouter、OpenAI，也可以填任意 OpenAI 兼容地址。token 在你自己选的服务商那里买。
+  - Key 只保存在当前页面内存里，不写入浏览器存储，关闭页面即消失；由浏览器直接发给你填写的地址，不经过 Deer Studio 的 BFF。
+  - 服务地址必须是 https（本机 `localhost` / `127.0.0.1` 的模型服务可以用 http），并且不能带用户名密码、`?` 查询参数或 `#` 片段。
+  - 当前版本的导演提案仍在本机按规则生成，还没有调用在线模型；这里保存的配置是为接入在线模型准备的。
 
-- **客户版与开发版严格分离**：Android 客户包默认以离线样片模式启动，零 `127.0.0.1` / `/api/health` 探测，飞行模式开箱即用；首屏常显「样片体验 · 不扣费」，彻底隐藏虚拟余额、租户切换、密钥输入、故障注入、账本及调试演练菜单；开发版 Web（`dev-offline`）继续保留完整 BFF / 账本测试能力。
-- **改镜头即见效的本地分镜预览播放器**：[StoryboardPlayerModal.tsx](apps/web/src/components/StoryboardPlayerModal.tsx) 与 [storyboardPlayback.ts](apps/web/src/lib/storyboardPlayback.ts) 按时间线实际 `trimStartSec / trimEndSec` 与叠化转场（`xfade`）顺序播放样图，并实时叠加用户编辑后的分镜描述字幕（明确告知改文字仅更新描述与剪辑参数，样片画面保持示例，不扣费）。
-- **真·落盘与可分享的客户意见反馈**：[FeedbackModal.tsx](apps/web/src/components/FeedbackModal.tsx) 实时持久化草稿与历史记录到 IndexedDB，预览文本包含准确安装包版本（`0.2.0-beta.2 / build 20003`）、包名、当前页面与用户描述（严禁自动附带工程、素材或密钥）；支持本机保存、剪贴板复制与 Android 原生系统分享，分享取消或无目标应用时保留草稿，绝不误报已送达。
-- **Android 原生体验与可续编工程包**：集成 Capacitor 9（`@capacitor/app / clipboard / filesystem / share / status-bar`），支持深色状态栏（`overlaysWebView: false`）、`adjustResize` 键盘防遮挡、返回键分层退出（弹窗 → 参数抽屉 → 分镜页 → 双击退出）以及 `.deer.zip` / `.deer.json` 原生文件分享与导入（明确区分保存工程包与未来成片视频导出）。
+## 生成流程
+
+1. 点「生成 / 重新生成 / 整批生成」，网页为这次点击生成一个执行意图和幂等键，先在本地写一条「提交中」记录，再直接提交到任务后端。
+2. 回执丢失（断网、超时、5xx）时记录转为「待核对」，之后按原幂等键向**同一个**后端实例核对，找到就接上，绝不重复生成；换了后端实例或后端离线时保持待核对，不会被其他后端判定为「未受理」。
+3. 同一镜头已有进行中的任务时，第二次点击会被拒绝（`OVERLAPPING_INFLIGHT_JOB`）；同一幂等键换了输入参数会被拒绝（`IDEMPOTENCY_CONFLICT`）。
+4. 精修失败时保留原片；单独精修只接受本服务生成过的原片，不会重新生成原片。
+
+## 任务后端
+
+| 后端 | 什么时候用 | 说明 |
+| --- | --- | --- |
+| 本地演示 | 没有启动 BFF 时 | 浏览器内的离线模拟器，结果是示例样片。 |
+| SQLite BFF（离线） | `bun run start:bff` | 白名单 HTTP 接口 + SQLite WAL 持久化，重启后可找回任务；结果仍是示例样片。开发令牌 `deer-local-dev`。 |
+| SQLite BFF + 实机 H3 网关 | 设置 `DEER_H3_GATEWAY_URL` | 真实调用 MiniMax-H3 网关生成图片和视频，下载到本机后通过签名链接播放（支持 Range）。 |
+
+实机模式的约束：
+
+- 必须设置自己的 `DEER_BFF_ACCESS_TOKEN`（至少 16 个字符，不能是开发令牌），否则 BFF 拒绝启动；网页在「引擎配置 → BFF 访问令牌」里填写，同样只存内存。
+- 启动后先读取网关的 `/v1/capabilities`，读到之前新任务返回 `409 GATEWAY_NOT_READY`；读取失败会退避重试（最长 60 秒一次）。
+- 首帧、尾帧、参考图只能来自本服务生成并保存的图片，以 `data:image/png;base64,…` 内联发给网关（单张最大 20 MiB）；其他来源返回 `422 INPUT_IMAGE_UNAVAILABLE`。
+- 合片和单独精修暂不走实机网关（返回 `ROUTE_UNAVAILABLE`）。
+- 已受理的实机任务写在 SQLite 里：BFF 重启后，已提交的按远端 ID 继续轮询，提交了但没来得及记下远端 ID 的先按幂等键向网关查找，确实没提交过的才提交，不会重复生成。
+- 状态轮询遇到网络错误、429、5xx 会退避重试；下载按大小上限流式写盘，超限即失败且不留半截文件。
+
+### BFF 环境变量
+
+| 变量 | 默认值 | 作用 |
+| --- | --- | --- |
+| `PORT` / `HOST` | `8787` / `127.0.0.1` | 监听地址。 |
+| `DEER_BFF_DB_PATH` | `./data/deer-studio-bff.sqlite` | SQLite 数据库文件。 |
+| `DEER_ARTIFACT_DIR` | `./data/artifacts` | 实机生成的图片和视频存放目录。 |
+| `DEER_BFF_ALLOWED_ORIGINS` | 本机 4178 / 5178 端口 | 允许跨域的网页来源，逗号分隔，不支持 `*`。 |
+| `DEER_BFF_ACCESS_TOKEN` | 离线模式为 `deer-local-dev` | BFF 访问令牌；实机或 production 模式必填。 |
+| `DEER_BFF_MODE` | `offline-mock` | 设为 `production` 时关闭开发令牌、测试接口和故障演练。 |
+| `DEER_BFF_AUTOCOMPLETE_MS` | `850` | 离线模式下示例任务自动完成的延迟。 |
+| `DEER_H3_GATEWAY_URL` | 未设置 | 实机 H3 网关地址；设置后强制 production 规则。 |
+| `DEER_H3_GATEWAY_KEY` | 未设置 | 实机网关的 Bearer Key，只在 BFF 进程内使用，不写入数据库或日志。 |
+
+## Android 客户试用版（`VITE_DEER_APP_FLAVOR=customer-beta`）
+
+- **客户版与开发版分离**：Android 客户包以离线样片模式启动，不探测 `127.0.0.1` / `/api/health`，飞行模式可用；首屏显示「样片体验 · 离线」，不显示引擎配置、故障演练和调试菜单，内容安全策略只允许连接自身。开发版 Web（`dev-offline`）保留完整的 BFF 联调与自带 Key 能力。
+- **本地分镜预览播放器**：[StoryboardPlayerModal.tsx](apps/web/src/components/StoryboardPlayerModal.tsx) 与 [storyboardPlayback.ts](apps/web/src/lib/storyboardPlayback.ts) 按时间线实际 `trimStartSec / trimEndSec` 与叠化转场顺序播放样图，并叠加用户编辑后的分镜描述字幕（改文字只更新描述与剪辑参数，样片画面保持示例）。
+- **可落盘、可分享的意见反馈**：[FeedbackModal.tsx](apps/web/src/components/FeedbackModal.tsx) 把草稿与历史记录持久化到 IndexedDB，预览文本包含安装包版本、包名、当前页面与用户描述（不自动附带工程、素材或密钥）；支持本机保存、复制与 Android 系统分享，分享取消时保留草稿。
+- **Android 原生体验与工程包**：集成 Capacitor（`@capacitor/app / clipboard / filesystem / share / status-bar`），支持深色状态栏、键盘防遮挡、返回键分层退出以及 `.deer.zip` / `.deer.json` 工程包分享与导入。
 
 完整打包、固定签名与覆盖升级指引见 [docs/ANDROID_BETA_RELEASE.md](docs/ANDROID_BETA_RELEASE.md)。
 
-## 架构与 Codex 五轮审计核心约束落地
+## 其他约束
 
-- **纯净独立仓库**：不引入任何 Toonflow 或第三方闭源软件源码，零充值/账号体系。
-- **P0-1 账本绑定与真实断线恢复**：每个订单在本地持久化 `(ledgerEnv, ledgerInstanceId, tenantId, idempotencyKey)`；健康检查返回 BFF 持久化 `ledgerInstanceId` 与 `schemaVersion`；浏览器连接过 BFF 或存在 BFF 订单后，`/api/health` 失败严格进入 `bff-unreachable`（「账本离线」，保留上次带时间戳余额、允许离线编辑），**绝不静默切换回本地演示账本**，更不允许异账本或失联态输出「未受理/未扣费」结论；`POST /api/batches` 真实断连、截断 JSON 或 5xx 均立即关闭旧确认框并转入 `unknown` 待核对，轮询失败自动指数退避并在耗尽后转 `unknown`。
-- **P0-2 跨标签预先打开报价重叠拦截**：客户端在提交前重查 IndexedDB 在途/新完成记录，服务端在 `BEGIN IMMEDIATE` 事务中原子校验同镜头在途任务（`OVERLAPPING_INFLIGHT_JOB`）以及单调水位 `batches.rowid > quote_batch_watermark` 后的新执行记录（`QUOTE_SUPERSEDED_BY_NEWER_EXECUTION`）；即使首单刚完成，旧报价也不能自动充当「主动重做」，而完成后显式重新询价的重做正常放行。
-- **P0-3 不可变原片元数据锁定定价**：`artifact_owners` 持久化产物 `variant / duration_sec / aspect_ratio / source_node_id`，单独补精修与时间线裁点边界严格读取服务端原片实际时长与画幅（5s 16:9 原片即使草稿改成 8s/4s/9:16 仍恒定按 `7,500 wms = 0.25 支` 询价与结算，缺源信息明确拒绝 `MISSING_SOURCE_METADATA`）。
-- **P1-1 带版本号的事务化 SQLite 迁移**：通过 `PRAGMA user_version`（当前 `v2`）与 `PRAGMA foreign_key_check` 在单一事务中原地升级 `e9dce48`（`batch_id → target_id`、`execution_intent_records.op`、旧 `merge_jobs` 标 `legacy=1` 且不编造裁点）及 `48c27c2` 测试库，完整保留历史批次、余额与在途预占；遇到未来版本号直接拒绝打开且不改写文件。
-- **P1-2 单次批准统一合片流水线**：点击 `询价合片导出` 经一次 `POST /api/batches` 审批即可在事务内原子写入可追溯的 `merge_jobs` 记录（含同源复用 `clipId`、入出裁点、叠化转场、配乐轨与 `is_offline_sample = 1` 样片标记，并同时登记 `op='batch'` 与 `op='merge'` 幂等索引，服务重启后可按原键找回）。
-- **P2 移动端与详情页精修状态统一**：`deriveNodeEnhanceStatus` 统一服务 `MobileMasterView`、`ABComparatorModal` 与 `StoryboardView`，清晰区分「示例样片 / 未开启 / 精修处理中 / 待核对 / 失败 / 已完成」，补精修进行中移动端列表不再残留上次失败提示。
-- **前序轮次能力完整保留**：内容寻址不可变素材库（`cas_<tenant>_<sha256>`）、双标签 `navigator.locks` 事务合并与语义撤销、同键异参（5s→8s）`409 IDEMPOTENCY_CONFLICT`、单调账本金额守恒与独占终态约束、`DEER_BFF_MODE=production` 自动禁用示例密钥。
+- **纯净独立仓库**：不引入任何 Toonflow 或第三方闭源软件源码。
+- **内容寻址素材库**：导入的素材按内容哈希存为 `cas_<sha256>`，同一 artifactId 换了字节也不会互相覆盖。
+- **多标签安全**：`navigator.locks` 串行化工程写入，导演提案支持语义撤销（只撤销提案本身，保留之后的手动修改）。
+- **带版本号的事务化迁移**：SQLite 用 `PRAGMA user_version`（当前 `v3`）在单一事务中升级 `e9dce48`（v0）与 v2 数据库，迁移中途失败整体回滚、下次启动再试；遇到更新版本的数据库直接拒绝打开。
 
-## 快速启动与验证（含 Web ⇄ SQLite BFF 完整联调）
+## 快速启动与验证
 
 ```bash
 # 1. 安装依赖
 bun install
 
-# 2. 严格 TypeScript 类型检查（core + web + bff）
+# 2. TypeScript 类型检查（core + web + bff）
 bun run typecheck
 
-# 3. 运行全量单元测试与 BFF HTTP/SQLite 集成测试（core + bff + web）
+# 3. 全部测试（core + bff + web，含假 H3 网关的实机链路测试）
 bun run test
 
-# 4. 启动本地 SQLite WAL 白名单 BFF（终端 1，默认 http://127.0.0.1:8787）
+# 4. 启动本地离线 BFF（终端 1，http://127.0.0.1:8787）
 bun run start:bff
 
-# 5. 构建并启动本地 Web 预览（终端 2，http://127.0.0.1:4178，自动代理 /api -> 127.0.0.1:8787）
+# 5. 构建并启动 Web 预览（终端 2，http://127.0.0.1:4178，/api 代理到 127.0.0.1:8787）
 bun run build && bun run --filter '@deer-studio/web' preview
-# 离线演示 Bearer Token：sk-deer-alpha-demo（客户 A）/ sk-deer-beta-demo（客户 B）
+```
+
+接实机 H3 网关时，把第 4 步换成（令牌和 Key 换成你自己的）：
+
+```bash
+DEER_H3_GATEWAY_URL=https://your-h3-gateway.example DEER_H3_GATEWAY_KEY=你的网关Key DEER_BFF_ACCESS_TOKEN=至少16位的私有令牌 bun run start:bff
 ```
 
 ## 开源依赖与素材来源说明

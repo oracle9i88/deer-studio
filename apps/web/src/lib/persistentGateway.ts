@@ -1,13 +1,8 @@
 import {
   MockStudioGateway,
-  stableDigest,
   type AcceptedBatch,
-  type ApprovalRecord,
   type CanvasGraph,
   type ChaosMode,
-  type LedgerEntry,
-  type QuoteError,
-  type ServerQuote,
   type StandaloneEnhanceSpec,
   type SubmitBatchError,
 } from "@deer-studio/core";
@@ -55,13 +50,13 @@ async function withGatewayTx<T>(
     }
 
     // Advance any simulated server-side batches whose completion deadline has passed
-    // (guarantees completions NEVER vanish on page reload or tenant switch!)
+    // (guarantees completions NEVER vanish on page reload!)
     const now = Date.now();
     let scheduleDirty = false;
     const remaining: StoredGatewayStateRow["pendingJobsSchedule"] = [];
     for (const item of schedule) {
       if (now >= item.completeAt) {
-        gw.completeBatch(item.batchId, item.chaosMode, now);
+        gw.completeBatch(item.batchId, item.chaosMode);
         scheduleDirty = true;
       } else {
         remaining.push(item);
@@ -87,55 +82,17 @@ async function withGatewayTx<T>(
   return exec();
 }
 
-/**
- * Returns or creates a stable persistent executionIntentId for (tenantId, projectId, nodeIds, inputDigests)
- * so two open tabs confirming the SAME unchanged scope share one execution intent and never double-charge.
- * Passing `forceNew = true` (explicit user "再生成" button) generates a fresh intent!
- */
-export async function getOrCreateExecutionIntent(params: {
-  tenantId: string;
-  projectId: string;
-  quote: ServerQuote;
-  forceNew?: boolean;
-}): Promise<string> {
-  const scopeHash = stableDigest({
-    contentRevision: params.quote.contentRevision,
-    items: params.quote.items
-      .map((i) => ({
-        n: i.nodeId,
-        op: i.op,
-        d: i.inputDigest,
-        r: i.resolvedRoute,
-        src: i.sourceArtifactId ?? null,
-      }))
-      .sort((a, b) => a.n.localeCompare(b.n)),
-  });
-  const intentKey = `${params.tenantId}::${params.projectId}::${scopeHash}`;
-  const exec = async () => {
-    if (!params.forceNew) {
-      const existing = await studioDb.executionIntents.get(intentKey);
-      if (existing) return existing.executionIntentId;
-    }
-    const freshId =
-      "exec_" +
-      (typeof crypto !== "undefined" && crypto.randomUUID
-        ? crypto.randomUUID().replace(/-/g, "").slice(0, 14)
-        : Date.now().toString(36));
-    await studioDb.executionIntents.put({
-      intentKey,
-      executionIntentId: freshId,
-      tenantId: params.tenantId,
-      projectId: params.projectId,
-      createdAt: Date.now(),
-    });
-    return freshId;
-  };
-  if (typeof navigator !== "undefined" && navigator.locks?.request) {
-    return navigator.locks.request(`${LOCK_NAME}_intent`, exec);
-  }
-  return exec();
+/** A fresh execution intent for one generate click (shared by the batch's idempotency key). */
+export function newExecutionIntentId(): string {
+  return (
+    "exec_" +
+    (typeof crypto !== "undefined" && crypto.randomUUID
+      ? crypto.randomUUID().replace(/-/g, "").slice(0, 14)
+      : `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 8)}`)
+  );
 }
 
+/** Offline simulated backend persisted in IndexedDB (used when no BFF is reachable). */
 export const persistentGateway = {
   async getInstanceId(): Promise<string> {
     return withGatewayTx(async (gw) => ({
@@ -144,70 +101,19 @@ export const persistentGateway = {
     }));
   },
 
-  async getTenantUsage(tenantId: string) {
-    return withGatewayTx(async (gw) => ({
-      result: gw.getTenantUsage(tenantId),
-      mutate: false,
-    }));
-  },
-
-  async getLedger(tenantId: string): Promise<LedgerEntry[]> {
-    return withGatewayTx(async (gw) => ({
-      result: gw.getLedger(tenantId),
-      mutate: false,
-    }));
-  },
-
-  async createQuote(params: {
+  async submitBatch(params: {
     graph: CanvasGraph;
-    nodeIds: string[];
-    tenantId: string;
-    enhanceSpecs?: Record<string, StandaloneEnhanceSpec>;
-  }): Promise<{ ok: true; quote: ServerQuote } | { ok: false; error: QuoteError }> {
-    return withGatewayTx(async (gw) => {
-      const res = gw.createQuote(params);
-      return { result: res, mutate: res.ok };
-    });
-  },
-
-  /**
-   * Single transactional Approve + Submit so no double-approval race can occur
-   * across re-entrant clicks or multiple open tabs sharing an executionIntentId.
-   */
-  async approveAndSubmitBatch(params: {
-    graph: CanvasGraph;
-    quoteId: string;
-    quoteToken: string;
-    tenantId: string;
     executionIntentId: string;
     idempotencyKey: string;
     nodeIds: string[];
     enhanceSpecs?: Record<string, StandaloneEnhanceSpec>;
     chaosMode: ChaosMode;
-  }): Promise<
-    | { ok: true; approval: ApprovalRecord; batch: AcceptedBatch }
-    | { ok: false; error: SubmitBatchError; approval?: ApprovalRecord }
-  > {
-    type ApproveAndSubmitResult =
-      | { ok: true; approval: ApprovalRecord; batch: AcceptedBatch }
-      | { ok: false; error: SubmitBatchError; approval?: ApprovalRecord };
-    return withGatewayTx<ApproveAndSubmitResult>(async (gw, schedule) => {
+  }): Promise<{ ok: true; batch: AcceptedBatch } | { ok: false; error: SubmitBatchError }> {
+    type SubmitResult = { ok: true; batch: AcceptedBatch } | { ok: false; error: SubmitBatchError };
+    return withGatewayTx<SubmitResult>(async (gw, schedule) => {
       const now = Date.now();
-      const aprRes = gw.approveQuote({
-        quoteId: params.quoteId,
-        tenantId: params.tenantId,
-        executionIntentId: params.executionIntentId,
-        now,
-      });
-      if (!aprRes.ok) {
-        return { result: { ok: false as const, error: aprRes.error }, mutate: false };
-      }
-
       const subRes = gw.submitBatch({
         graph: params.graph,
-        tenantId: params.tenantId,
-        approvalId: aprRes.approval.approvalId,
-        quoteToken: params.quoteToken,
         idempotencyKey: params.idempotencyKey,
         executionIntentId: params.executionIntentId,
         nodeIds: params.nodeIds,
@@ -216,44 +122,25 @@ export const persistentGateway = {
         now,
       });
 
-      // Even if HTTP receipt dropped after accept, the server-side batch WAS accepted and will complete!
       if (!subRes.ok) {
+        // Even if the receipt dropped after accept, the batch WAS accepted and will complete.
         if (subRes.error.code === "RECEIPT_DROPPED_SIMULATED") {
-          const resolved = gw.resolveByIdempotency({
-            tenantId: params.tenantId,
-            op: "batch",
-            idempotencyKey: params.idempotencyKey,
-          });
+          const resolved = gw.resolveByIdempotency({ op: "batch", idempotencyKey: params.idempotencyKey });
           if (resolved.found && !schedule.some((s) => s.batchId === resolved.batch.batchId)) {
-            // Note: drop_receipt_after_accept completes normally on the server after 850ms!
-            schedule.push({
-              batchId: resolved.batch.batchId,
-              chaosMode: "normal",
-              completeAt: now + 850,
-            });
+            schedule.push({ batchId: resolved.batch.batchId, chaosMode: "normal", completeAt: now + 850 });
           }
-          return {
-            result: { ok: false as const, error: subRes.error, approval: aprRes.approval },
-            mutate: true,
-          };
+          return { result: { ok: false as const, error: subRes.error }, mutate: true };
         }
-        return { result: { ok: false as const, error: subRes.error }, mutate: true };
+        return { result: { ok: false as const, error: subRes.error }, mutate: false };
       }
 
       if (!schedule.some((s) => s.batchId === subRes.batch.batchId)) {
         const allTerminal = subRes.batch.jobs.every((j) => j.status === "succeeded" || j.status === "failed");
         if (!allTerminal) {
-          schedule.push({
-            batchId: subRes.batch.batchId,
-            chaosMode: params.chaosMode,
-            completeAt: now + 850,
-          });
+          schedule.push({ batchId: subRes.batch.batchId, chaosMode: params.chaosMode, completeAt: now + 850 });
         }
       }
-      return {
-        result: { ok: true as const, approval: aprRes.approval, batch: subRes.batch },
-        mutate: true,
-      };
+      return { result: { ok: true as const, batch: subRes.batch }, mutate: true };
     });
   },
 
@@ -264,7 +151,6 @@ export const persistentGateway = {
    * - `{ ok: false, error }` (query failed -> caller MUST keep `unknown`!)
    */
   async resolveByIdempotency(params: {
-    tenantId: string;
     op: "batch";
     idempotencyKey: string;
   }): Promise<
@@ -283,16 +169,9 @@ export const persistentGateway = {
     }
   },
 
-  async getBatch(tenantId: string, batchId: string): Promise<AcceptedBatch | null> {
+  async getBatch(batchId: string): Promise<AcceptedBatch | null> {
     return withGatewayTx(async (gw) => ({
-      result: gw.getBatch(tenantId, batchId),
-      mutate: false,
-    }));
-  },
-
-  async verifyArtifactAccess(tenantId: string, artifactIds: string[]) {
-    return withGatewayTx(async (gw) => ({
-      result: gw.verifyArtifactAccess(tenantId, artifactIds),
+      result: gw.getBatch(batchId),
       mutate: false,
     }));
   },

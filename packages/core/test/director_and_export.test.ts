@@ -105,7 +105,6 @@ describe("Director flat schema, camera compiler, key check, and portable export/
     const digest = await sha256Hex(bytes);
     const meta: MediaArtifactMeta = {
       artifactId: "art_sample_1",
-      ownerTenantId: "tenant_alpha",
       variant: "orig",
       mediaKind: "image",
       mimeType: "image/png",

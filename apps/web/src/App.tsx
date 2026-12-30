@@ -11,7 +11,6 @@ import { ABComparatorModal } from "./components/ABComparatorModal";
 import { AboutBetaModal } from "./components/AboutBetaModal";
 import { AgentHubView } from "./components/AgentHubView";
 import { AgentImportModal } from "./components/AgentImportModal";
-import { ApprovalModal } from "./components/ApprovalModal";
 import { DirectorSidebar } from "./components/DirectorSidebar";
 import { EngineConfigModal } from "./components/EngineConfigModal";
 import { ExportImportModal } from "./components/ExportImportModal";
@@ -48,7 +47,6 @@ export const App: React.FC = () => {
     mobileInspectorOpen,
     setMobileInspectorOpen,
     openNodeEditor,
-    tenantId,
     sessionEpoch,
   } = useStudioStore();
   const customerBeta = isCustomerBetaMode();
@@ -97,10 +95,10 @@ export const App: React.FC = () => {
     });
   }, [refreshGatewayAndRuns, pushToast, setMobileTab]);
 
-  // Close mobile inspector drawer whenever tenant switches
+  // Close mobile inspector drawer whenever the in-memory session is cleared
   useEffect(() => {
     setMobileInspectorOpen(false);
-  }, [tenantId, sessionEpoch, setMobileInspectorOpen]);
+  }, [sessionEpoch, setMobileInspectorOpen]);
 
   const selectedNode = graph.nodes.find((n) => n.id === selectedNodeId);
 
@@ -214,9 +212,8 @@ export const App: React.FC = () => {
       <MobileBottomNav />
 
       {/* Modals: EngineConfigModal is NEVER mounted in Customer Beta flavor! */}
-      {!customerBeta && <ApprovalModal />}
       <ABComparatorModal />
-      {!customerBeta && openModal === "engine" && <EngineConfigModal key={`${tenantId}:${sessionEpoch}`} />}
+      {!customerBeta && openModal === "engine" && <EngineConfigModal key={`session:${sessionEpoch}`} />}
       <AboutBetaModal />
       <StoryboardPlayerModal
         open={openModal === "player"}

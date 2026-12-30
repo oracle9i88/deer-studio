@@ -231,7 +231,7 @@ export const StoryboardPlayerModal: React.FC<{
                       : "样片预览"}
                   </span>
                   <span className="px-2 py-1 rounded bg-[#231910]/90 border border-[#df9e42]/50 text-[11px] text-[#f6c478] shrink-0">
-                    样片预览 · 不扣费
+                    样片预览 · 离线
                   </span>
                 </div>
 

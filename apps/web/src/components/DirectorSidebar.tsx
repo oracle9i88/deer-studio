@@ -7,7 +7,6 @@ import {
   CAMERA_LIGHTINGS,
   CAMERA_MOVEMENTS,
   compileCameraPrompt,
-  formatUnits,
   type AspectRatio,
   type AssetNodeConfig,
   type CameraNodeConfig,
@@ -29,7 +28,6 @@ import {
   Play,
   RefreshCw,
   Send,
-  ShieldCheck,
   Trash2,
   Undo2,
 } from "lucide-react";
@@ -37,14 +35,12 @@ import { getAllAgents, resolveAgentById } from "@/lib/agentStore";
 import { isCustomerBetaMode } from "@/lib/appMode";
 import { useStudioStore } from "@/store/useStudioStore";
 
-export const DirectorSidebar: React.FC<{ forcedTab?: "director" | "inspector" | "ledger" }> = ({
+export const DirectorSidebar: React.FC<{ forcedTab?: "director" | "inspector" | "runs" }> = ({
   forcedTab,
 }) => {
   const {
     graph,
     runs,
-    ledger,
-    usage,
     selectedNodeId,
     rightTab,
     setRightTab,
@@ -60,19 +56,19 @@ export const DirectorSidebar: React.FC<{ forcedTab?: "director" | "inspector" | 
     lastAppliedUndoDelta,
     updateNodeConfig,
     deleteNode,
-    requestQuoteForNodes,
+    generateNodes,
+    isSubmitting,
     openABCompare,
     setOpenModal,
     setMobileInspectorOpen,
     reconcilePendingRuns,
-    testCrossTenantMergeGuard,
   } = useStudioStore();
 
   const [input, setInput] = useState("");
   const messagesEndRef = useRef<HTMLDivElement | null>(null);
   const customerBeta = isCustomerBetaMode();
   const rawTab = forcedTab ?? rightTab;
-  const tab = customerBeta && rawTab === "ledger" ? "director" : rawTab;
+  const tab = customerBeta && rawTab === "runs" ? "director" : rawTab;
   const selectedNode = graph.nodes.find((n) => n.id === selectedNodeId) ?? null;
   const allAgents = getAllAgents(customAgents);
   const activeAgent = resolveAgentById(customAgents, activeAgentId);
@@ -105,7 +101,7 @@ export const DirectorSidebar: React.FC<{ forcedTab?: "director" | "inspector" | 
             : ([
                 { id: "director", label: "导演提案" },
                 { id: "inspector", label: "节点参数" },
-                { id: "ledger", label: "任务与账本" },
+                { id: "runs", label: "任务记录" },
               ] as const)
           ).map((item) => (
             <button
@@ -191,8 +187,8 @@ export const DirectorSidebar: React.FC<{ forcedTab?: "director" | "inspector" | 
                   <div className="mt-3 pt-2.5 border-t border-[#242f2a] space-y-2">
                     <div className="text-[13px] font-medium text-[#df9e42]">
                       {customerBeta
-                        ? `分镜结构提案（仅改结构，不扣费）`
-                        : `plan_canvas 候选变更（基线 r${m.proposal.plan.baseRevision}${m.proposal.repairedOnce ? " · 经单次修复" : ""}，仅改结构不扣费）`}
+                        ? `分镜结构提案（仅改结构）`
+                        : `plan_canvas 候选变更（基线 r${m.proposal.plan.baseRevision}${m.proposal.repairedOnce ? " · 经单次修复" : ""}，仅改结构）`}
                     </div>
                     <ul className="space-y-1 text-[13px] text-[#98a8a0]">
                       {m.proposal.summaryLines.map((line, i) => (
@@ -488,16 +484,17 @@ export const DirectorSidebar: React.FC<{ forcedTab?: "director" | "inspector" | 
                     </label>
                     {customerBeta ? (
                       <div className="p-2.5 rounded-md bg-[#141e19] border border-[#294035] text-[12px] text-[#98c5b1] leading-relaxed">
-                        样片体验提示：修改文字会即时保存到本机，画面保持内置示例静帧（不扣费）。
+                        样片体验提示：修改文字会即时保存到本机，画面保持内置示例静帧。
                       </div>
                     ) : (
                       <button
                         type="button"
-                        onClick={() => void requestQuoteForNodes([selectedNode.id])}
-                        className="w-full flex items-center justify-center gap-1.5 py-2 rounded-md bg-[#df9e42] text-[#0b0e0d] text-[14px] font-semibold hover:bg-[#eab05c] cursor-pointer"
+                        disabled={isSubmitting}
+                        onClick={() => void generateNodes([selectedNode.id])}
+                        className="w-full flex items-center justify-center gap-1.5 py-2 rounded-md bg-[#df9e42] text-[#0b0e0d] text-[14px] font-semibold hover:bg-[#eab05c] disabled:opacity-60 disabled:cursor-wait cursor-pointer"
                       >
                         <Play className="w-4 h-4" />
-                        <span>模拟询价并生成</span>
+                        <span>{isSubmitting ? "提交中…" : "生成"}</span>
                       </button>
                     )}
                   </div>
@@ -511,7 +508,7 @@ export const DirectorSidebar: React.FC<{ forcedTab?: "director" | "inspector" | 
                   <div className="space-y-3">
                     {customerBeta && (
                       <div className="p-2.5 rounded-md bg-[#141e19] border border-[#294035] text-[12px] text-[#98c5b1] leading-relaxed">
-                        修改镜头描述与参数会立即保存并同步到分镜预览字幕；当前为内置样片，画面不会重新生成，也不扣费。
+                        修改镜头描述与参数会立即保存并同步到分镜预览字幕；当前为内置样片，画面不会重新生成。
                       </div>
                     )}
                     <label className="block space-y-1">
@@ -533,9 +530,11 @@ export const DirectorSidebar: React.FC<{ forcedTab?: "director" | "inspector" | 
                           }
                           className="w-full rounded-md bg-[#161d1a] border border-[#242f2a] px-2.5 py-2 text-[14px] text-[#f1f4f2]"
                         >
-                          <option value="fast">高清均衡 (1.0×)</option>
-                          <option value="cinema">电影旗舰 (1.8×)</option>
-                          <option value="omni">全能首尾帧 (6.0×)</option>
+                          <option value="fast">高清极速 (R=1 · 1.0×)</option>
+                          <option value="cinema">电影均衡 (R=2 · 1.8×)</option>
+                          <option value="looped">旗舰递归 (R=3 · 2.2×)</option>
+                          <option value="ref">多主体参考 (Ref2VA · 2.0×)</option>
+                          <option value="omni">全能首尾帧 (FL2VA · 6.0×)</option>
                         </select>
                       </label>
                       <label className="block space-y-1">
@@ -609,11 +608,12 @@ export const DirectorSidebar: React.FC<{ forcedTab?: "director" | "inspector" | 
                       ) : (
                         <button
                           type="button"
-                          onClick={() => void requestQuoteForNodes([selectedNode.id])}
-                          className="flex-1 flex items-center justify-center gap-1.5 py-2 rounded-md bg-[#df9e42] text-[#0b0e0d] text-[14px] font-semibold hover:bg-[#eab05c] cursor-pointer"
+                          disabled={isSubmitting}
+                          onClick={() => void generateNodes([selectedNode.id])}
+                          className="flex-1 flex items-center justify-center gap-1.5 py-2 rounded-md bg-[#df9e42] text-[#0b0e0d] text-[14px] font-semibold hover:bg-[#eab05c] disabled:opacity-60 disabled:cursor-wait cursor-pointer"
                         >
                           <Play className="w-4 h-4" />
-                          <span>模拟询价</span>
+                          <span>{isSubmitting ? "提交中…" : "生成"}</span>
                         </button>
                       )}
                       {selectedNode.enhancedPreviewUrl && (
@@ -639,7 +639,7 @@ export const DirectorSidebar: React.FC<{ forcedTab?: "director" | "inspector" | 
                       <span className="text-[13px] text-[#98a8a0]">
                         {customerBeta
                           ? "预设输出精修规格（接入真实算力后生效）"
-                          : "独立精修档位（按叠化后输出成片时长计费，校验全部源片段画幅）"}
+                          : "独立精修档位（按叠化后输出成片时长处理，校验全部源片段画幅）"}
                       </span>
                       <select
                         value={cfg.enhanceMode}
@@ -648,7 +648,7 @@ export const DirectorSidebar: React.FC<{ forcedTab?: "director" | "inspector" | 
                         }
                         className="w-full rounded-md bg-[#161d1a] border border-[#242f2a] px-2.5 py-2 text-[14px] text-[#f1f4f2]"
                       >
-                        <option value="none">仅无损叠化合片{customerBeta ? "" : "（0 支）"}</option>
+                        <option value="none">仅无损叠化合片</option>
                         <option value="1080p_master">合片 + 1080p 7B-Sharp 精修</option>
                         <option value="2k">合片 + 2K 精修</option>
                         <option value="4k">合片 + 4K 精修</option>
@@ -682,10 +682,11 @@ export const DirectorSidebar: React.FC<{ forcedTab?: "director" | "inspector" | 
                     ) : (
                       <button
                         type="button"
-                        onClick={() => void requestQuoteForNodes([selectedNode.id])}
-                        className="w-full py-2 rounded-md bg-[#df9e42] text-[#0b0e0d] text-[14px] font-semibold hover:bg-[#eab05c] cursor-pointer"
+                        disabled={isSubmitting}
+                        onClick={() => void generateNodes([selectedNode.id])}
+                        className="w-full py-2 rounded-md bg-[#df9e42] text-[#0b0e0d] text-[14px] font-semibold hover:bg-[#eab05c] disabled:opacity-60 disabled:cursor-wait cursor-pointer"
                       >
-                        询价并执行合片
+                        {isSubmitting ? "提交中…" : "执行合片"}
                       </button>
                     )}
                   </div>
@@ -696,29 +697,9 @@ export const DirectorSidebar: React.FC<{ forcedTab?: "director" | "inspector" | 
         </div>
       )}
 
-      {/* TAB 3: RUN HISTORY, RECOVERY & INTEGER LEDGER (Dev/QA mode only!) */}
-      {!customerBeta && tab === "ledger" && (
+      {/* TAB 3: RUN HISTORY & RECOVERY (Dev/QA mode only!) */}
+      {!customerBeta && tab === "runs" && (
         <div className="flex-1 overflow-y-auto p-4 space-y-5">
-          <div className="p-3.5 rounded-lg bg-[#141a17] border border-[#242f2a] space-y-2">
-            <div className="flex items-center justify-between">
-              <span className="text-[14px] font-semibold text-[#f1f4f2]">{usage.label}</span>
-              <span className="text-[13px] text-[#98a8a0]">持久化模拟账本</span>
-            </div>
-            <div className="grid grid-cols-3 gap-2 pt-1 tabular-nums">
-              <div>
-                <div className="text-[12px] text-[#98a8a0]">可用配额</div>
-                <div className="text-[16px] font-semibold text-[#df9e42]">{usage.availableUnitsDisplay} 支</div>
-              </div>
-              <div>
-                <div className="text-[12px] text-[#98a8a0]">在途预占</div>
-                <div className="text-[16px] font-semibold text-[#5294d8]">{usage.reservedUnitsDisplay} 支</div>
-              </div>
-              <div>
-                <div className="text-[12px] text-[#98a8a0]">已结算</div>
-                <div className="text-[16px] font-semibold text-[#3ca374]">{usage.settledUnitsDisplay} 支</div>
-              </div>
-            </div>
-          </div>
 
           {runs.some((r) => r.status === "unknown") && (
             <button
@@ -757,10 +738,11 @@ export const DirectorSidebar: React.FC<{ forcedTab?: "director" | "inspector" | 
                       {r.status === "unknown" ? "正在核对 (unknown)" : r.status}
                     </span>
                   </div>
-                  <div className="text-[#98a8a0] tabular-nums">
-                    {r.quotedWeightedMs.toLocaleString()} wms（{formatUnits(r.quotedWeightedMs)} 支）
+                  <div className="text-[#98a8a0] tabular-nums break-all">
+                    {r.op} · {r.resolvedModel}
                     {r.remoteJobId ? ` · ${r.remoteJobId}` : ""}
                   </div>
+                  {r.routeChangeReason && <div className="text-[#98a8a0]">路由调整：{r.routeChangeReason}</div>}
                   {r.staleReason && (
                     <div className="flex items-center gap-1 text-[#df9e42]">
                       <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
@@ -773,46 +755,12 @@ export const DirectorSidebar: React.FC<{ forcedTab?: "director" | "inspector" | 
             )}
           </div>
 
-          {/* Ledger Entries */}
-          {ledger.length > 0 && (
-            <div className="space-y-2">
-              <h3 className="text-[14px] font-semibold text-[#f1f4f2]">互斥终态账本（settled XOR released）</h3>
-              <div className="space-y-1.5">
-                {ledger
-                  .slice()
-                  .reverse()
-                  .slice(0, 12)
-                  .map((entry) => (
-                    <div
-                      key={entry.entryId}
-                      className="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded bg-[#0e1210] border border-[#242f2a] text-[12px] tabular-nums"
-                    >
-                      <span className="text-[#c5d0ca] truncate">
-                        {entry.feeKind} · {entry.phase}
-                      </span>
-                      <span className="text-[#98a8a0] shrink-0">
-                        {entry.weightedMs.toLocaleString()} wms ({formatUnits(entry.weightedMs)} 支)
-                      </span>
-                    </div>
-                  ))}
-              </div>
-            </div>
-          )}
-
           {/* Local Debug Drills tucked neatly in collapsible disclosure */}
           <details className="rounded-lg bg-[#0e1210] border border-[#242f2a] px-3.5 py-2.5 text-[13px]">
             <summary className="cursor-pointer text-[#98a8a0] hover:text-[#f1f4f2]">
               M1a 本地安全与容错调试演练
             </summary>
             <div className="mt-2.5 pt-2.5 border-t border-[#1e2723] space-y-2">
-              <button
-                type="button"
-                onClick={() => void testCrossTenantMergeGuard()}
-                className="w-full flex items-center justify-center gap-1.5 py-1.5 px-3 rounded bg-[#161d1a] border border-[#34433c] text-[#c5d0ca] cursor-pointer"
-              >
-                <ShieldCheck className="w-4 h-4 text-[#3ca374]" />
-                <span>演练跨租户合片防串读拦截</span>
-              </button>
               <button
                 type="button"
                 onClick={() => sendDirectorPrompt("单次修复成功测试", "ok_after_repair")}

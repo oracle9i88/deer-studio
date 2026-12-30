@@ -1,4 +1,4 @@
-import Dexie, { type Table } from "dexie";
+import Dexie, { type Table, type Transaction } from "dexie";
 import type {
   CanvasGraph,
   ChaosMode,
@@ -6,14 +6,16 @@ import type {
   NodeRun,
   SerializedGatewaySnapshot,
 } from "@deer-studio/core";
+import { planMetaUpgradeToV3, upgradeArtifactRowToV3, upgradeProjectRowToV3, upgradeRunRowToV3 } from "./dbUpgrade";
 
 export interface StoredProjectRow {
   projectId: string;
-  tenantId: string;
   title: string;
   graph: CanvasGraph;
   updatedAt: number;
 }
+
+export type BackendEnv = "sqlite-bff" | "local-demo";
 
 export interface StoredRunRow extends NodeRun {
   projectId: string;
@@ -23,14 +25,13 @@ export interface StoredRunRow extends NodeRun {
   sourceArtifactId?: string;
   /** Traceable merge_jobs ID when op === "merge" or master+enhance. */
   mergeJobId?: string;
-  /** Codex P0-1: Authoritative ledger environment & persistent instance ID that owns this order. */
-  ledgerEnv?: "sqlite-bff" | "local-demo";
-  ledgerInstanceId?: string;
+  /** The backend (and its persistent instance ID) that accepted this job; only it may answer for it. */
+  backendEnv?: BackendEnv;
+  backendInstanceId?: string;
 }
 
 export interface StoredArtifactRow {
   artifactId: string;
-  tenantId: string;
   meta: MediaArtifactMeta;
   blob?: Blob;
   updatedAt: number;
@@ -48,19 +49,25 @@ export interface StoredGatewayStateRow {
   updatedAt: number;
 }
 
-export interface StoredExecutionIntentRow {
-  /** Deterministic key: `${tenantId}::${projectId}::${scopeHash}` */
-  intentKey: string;
-  executionIntentId: string;
-  tenantId: string;
-  projectId: string;
-  createdAt: number;
-}
-
 export interface StoredMetaRow {
   key: string;
   value: unknown;
   updatedAt: number;
+}
+
+/**
+ * v3 folds the old per-tenant workspaces ("内测客户 A/B") into the single local workspace:
+ * every project, run, asset and imported agent is kept; tenant fields and the cached
+ * balance rows are removed, and run rows get their backend binding renamed.
+ */
+async function upgradeToSingleWorkspace(tx: Transaction): Promise<void> {
+  await tx.table("projects").toCollection().modify(upgradeProjectRowToV3);
+  await tx.table("runs").toCollection().modify(upgradeRunRowToV3);
+  await tx.table("artifacts").toCollection().modify(upgradeArtifactRowToV3);
+  const meta = tx.table("meta");
+  const plan = planMetaUpgradeToV3((await meta.toArray()) as StoredMetaRow[], Date.now());
+  await meta.bulkDelete(plan.remove);
+  if (plan.put.length > 0) await meta.bulkPut(plan.put);
 }
 
 class DeerStudioDB extends Dexie {
@@ -68,7 +75,6 @@ class DeerStudioDB extends Dexie {
   runs!: Table<StoredRunRow, string>;
   artifacts!: Table<StoredArtifactRow, string>;
   gatewayState!: Table<StoredGatewayStateRow, string>;
-  executionIntents!: Table<StoredExecutionIntentRow, string>;
   meta!: Table<StoredMetaRow, string>;
 
   constructor() {
@@ -88,6 +94,17 @@ class DeerStudioDB extends Dexie {
       executionIntents: "intentKey, tenantId, projectId, createdAt",
       meta: "key, updatedAt",
     });
+    this.version(3)
+      .stores({
+        projects: "projectId, updatedAt",
+        runs: "runId, projectId, nodeId, idempotencyKey, status, createdAt, updatedAt",
+        artifacts: "artifactId, updatedAt",
+        gatewayState: "id",
+        // Quote-bound execution intents are gone: every generate click now gets a fresh intent.
+        executionIntents: null,
+        meta: "key, updatedAt",
+      })
+      .upgrade(upgradeToSingleWorkspace);
   }
 }
 

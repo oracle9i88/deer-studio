@@ -223,7 +223,7 @@ export const AgentImportModal: React.FC = () => {
           <div className="flex items-start gap-2 rounded-lg bg-[#122019] border border-[#264435] px-3 py-2 text-[12px] text-[#9ad9bc]">
             <ShieldCheck className="w-4 h-4 text-[#3ca374] shrink-0 mt-0.5" />
             <span>
-              安全声明：外部智能体仅导入角色提示词与镜头偏好（纯声明式规则），自动过滤密钥与外链，绝不执行脚本，也不会自动扣费。
+              安全声明：外部智能体仅导入角色提示词与镜头偏好（纯声明式规则），自动过滤密钥与外链，绝不执行脚本，也不会自动发起生成。
             </span>
           </div>
 

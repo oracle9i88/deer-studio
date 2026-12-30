@@ -20,15 +20,15 @@ export function extractAssetId(url?: string): string | null {
 }
 
 /**
- * Content-addressed immutable storage key scoped by tenant + SHA-256 content digest.
- * Guarantees two bundles reusing the same external artifactId with DIFFERENT image bytes
- * can NEVER overwrite each other in IndexedDB (fixes Codex Second-Batch Asset Overwrite!).
+ * Content-addressed immutable storage key from the SHA-256 content digest.
+ * Two bundles reusing the same external artifactId with DIFFERENT image bytes
+ * can NEVER overwrite each other in IndexedDB.
  */
-export function makeContentAddressedAssetId(tenantId: string, contentSha256: string): string {
-  return `cas_${tenantId}_${contentSha256}`;
+export function makeContentAddressedAssetId(contentSha256: string): string {
+  return `cas_${contentSha256}`;
 }
 
-/** Revokes all managed ObjectURLs on tenant switch or logout (zero cross-tenant preview leaks!). */
+/** Revokes all managed ObjectURLs (e.g. when the page unloads or the project is closed). */
 export function revokeAllSessionAssetUrls(): void {
   for (const objUrl of sessionObjectUrls.values()) {
     try {
@@ -40,20 +40,17 @@ export function revokeAllSessionAssetUrls(): void {
   sessionObjectUrls.clear();
 }
 
-export async function resolveRenderableUrl(
-  tenantId: string,
-  uriOrUrl?: string,
-): Promise<string | undefined> {
+export async function resolveRenderableUrl(uriOrUrl?: string): Promise<string | undefined> {
   if (!uriOrUrl) return undefined;
   const assetId = extractAssetId(uriOrUrl);
   if (!assetId) return uriOrUrl;
 
-  const cacheKey = `${tenantId}::${assetId}`;
+  const cacheKey = assetId;
   const cached = sessionObjectUrls.get(cacheKey);
   if (cached) return cached;
 
   const row = await studioDb.artifacts.get(assetId);
-  if (!row || row.tenantId !== tenantId || !row.blob) return undefined;
+  if (!row || !row.blob) return undefined;
   const objUrl = URL.createObjectURL(row.blob);
   sessionObjectUrls.set(cacheKey, objUrl);
   return objUrl;
@@ -66,7 +63,6 @@ export async function resolveRenderableUrl(
  * on previously existing projects!
  */
 export async function importProjectAndAssetsAtomically(params: {
-  tenantId: string;
   graph: CanvasGraph;
   restoredAssets: Array<{ entry: ExportedAssetEntry; bytes: Uint8Array }>;
 }): Promise<CanvasGraph> {
@@ -83,11 +79,10 @@ export async function importProjectAndAssetsAtomically(params: {
     const copy = new Uint8Array(item.bytes.byteLength);
     copy.set(item.bytes);
     const actualSha = await sha256Hex(copy);
-    const casId = makeContentAddressedAssetId(params.tenantId, actualSha);
+    const casId = makeContentAddressedAssetId(actualSha);
     const blob = new Blob([copy], { type: item.entry.mimeType });
     const meta: MediaArtifactMeta = {
       artifactId: casId,
-      ownerTenantId: params.tenantId,
       variant: item.entry.variant,
       mediaKind: item.entry.mediaKind,
       mimeType: item.entry.mimeType,
@@ -99,7 +94,6 @@ export async function importProjectAndAssetsAtomically(params: {
     };
     rowsToSave.push({
       artifactId: casId,
-      tenantId: params.tenantId,
       meta,
       blob,
       updatedAt: now,
@@ -144,7 +138,6 @@ export async function importProjectAndAssetsAtomically(params: {
     }
     await studioDb.projects.put({
       projectId: nextGraph.projectId,
-      tenantId: params.tenantId,
       title: nextGraph.title,
       graph: nextGraph,
       updatedAt: nextGraph.updatedAt,
@@ -160,7 +153,6 @@ export async function importProjectAndAssetsAtomically(params: {
  * Falls back to fetching bundled `/samples/` ONLY when a sample URL hasn't been cached yet.
  */
 export async function collectProjectAssetPayloads(params: {
-  tenantId: string;
   graph: CanvasGraph;
 }): Promise<{
   payloads: Array<{ meta: MediaArtifactMeta; bytes: Uint8Array }>;
@@ -182,7 +174,7 @@ export async function collectProjectAssetPayloads(params: {
       if (seenIds.has(assetId)) continue;
       seenIds.add(assetId);
       const row = await studioDb.artifacts.get(assetId);
-      if (!row || row.tenantId !== params.tenantId || !row.blob) {
+      if (!row || !row.blob) {
         missingRefs.push(assetId);
         continue;
       }
@@ -212,10 +204,9 @@ export async function collectProjectAssetPayloads(params: {
         const digest = await sha256Hex(bytes);
         const copy = new Uint8Array(bytes.byteLength);
         copy.set(bytes);
-        const casId = makeContentAddressedAssetId(params.tenantId, digest);
+        const casId = makeContentAddressedAssetId(digest);
         const meta: MediaArtifactMeta = {
           artifactId: sampleAlias,
-          ownerTenantId: params.tenantId,
           variant: uri.includes("enhanced") ? "enhanced" : "orig",
           mediaKind: "image",
           mimeType: "image/jpeg",
@@ -229,7 +220,6 @@ export async function collectProjectAssetPayloads(params: {
         if (!existing) {
           await studioDb.artifacts.put({
             artifactId: casId,
-            tenantId: params.tenantId,
             meta: { ...meta, artifactId: casId },
             blob: new Blob([copy], { type: "image/jpeg" }),
             updatedAt: Date.now(),

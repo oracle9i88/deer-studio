@@ -250,7 +250,7 @@ export const ExportImportModal: React.FC = () => {
             </div>
             {storageInfo && (
               <div className="tabular-nums">
-                本机存储：已用 {storageInfo.usageMiB} MiB / 估算配额 {storageInfo.quotaMiB} MiB
+                本机存储：已用 {storageInfo.usageMiB} MiB / 浏览器可用空间约 {storageInfo.quotaMiB} MiB
               </div>
             )}
           </div>

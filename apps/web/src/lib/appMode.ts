@@ -15,7 +15,7 @@ export interface RuntimeAppInfo {
 
 /**
  * Resolves whether the app runs in Customer Trial Beta mode (hides dev/QA controls,
- * virtual balances, tenant switcher, API key inputs, fault injection, and 127.0.0.1 BFF probes)
+ * engine settings, fault injection, and 127.0.0.1 BFF probes)
  * vs Dev/QA offline integration mode.
  */
 export function resolveAppFlavor(options?: {

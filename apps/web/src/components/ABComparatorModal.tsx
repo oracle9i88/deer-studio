@@ -14,7 +14,7 @@ export const ABComparatorModal: React.FC = () => {
     graph,
     runs,
     resolvedAssetUrls,
-    requestStandaloneEnhanceQuote,
+    requestStandaloneEnhance,
     reconcilePendingRuns,
   } = useStudioStore();
   const [splitPct, setSplitPct] = useState(50);
@@ -91,7 +91,7 @@ export const ABComparatorModal: React.FC = () => {
               <div className="p-3.5 rounded-lg bg-[#df9e42]/14 border border-[#df9e42]/50 text-[14px] text-[#f6c478] flex items-center justify-between gap-3 flex-wrap">
                 <div className="flex items-center gap-2">
                   <AlertTriangle className="w-5 h-5 shrink-0" />
-                  <span>存在待核对任务，请先向原账本核对恢复原单（原片安全保留）。</span>
+                  <span>存在待核对任务，请先向原任务后端核对恢复原单（原片安全保留）。</span>
                 </div>
                 <button
                   type="button"
@@ -127,7 +127,7 @@ export const ABComparatorModal: React.FC = () => {
                     type="button"
                     onClick={() => {
                       setOpenModal(null);
-                      void requestStandaloneEnhanceQuote(node.id, targetEnhanceMode);
+                      void requestStandaloneEnhance(node.id, targetEnhanceMode);
                     }}
                     className="flex items-center gap-1.5 px-3.5 py-1.5 rounded-md bg-[#df9e42] text-[#0b0e0d] text-[13px] font-semibold hover:bg-[#eab05c] cursor-pointer"
                   >
@@ -159,12 +159,12 @@ export const ABComparatorModal: React.FC = () => {
                     type="button"
                     onClick={() => {
                       setOpenModal(null);
-                      void requestStandaloneEnhanceQuote(node.id, targetEnhanceMode);
+                      void requestStandaloneEnhance(node.id, targetEnhanceMode);
                     }}
                     className="flex items-center gap-1.5 px-3.5 py-1.5 rounded-md bg-[#df9e42] text-[#0b0e0d] text-[13px] font-semibold hover:bg-[#eab05c] cursor-pointer"
                   >
                     <Sparkles className="w-3.5 h-3.5" />
-                    <span>单独发起 {targetEnhanceMode.toUpperCase()} 精修询价</span>
+                    <span>单独发起 {targetEnhanceMode.toUpperCase()} 精修</span>
                   </button>
                 )}
               </div>

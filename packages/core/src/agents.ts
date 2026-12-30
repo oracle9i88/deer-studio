@@ -45,7 +45,7 @@ export const AGENT_RECIPE_LABELS: Record<AgentWorkflowRecipe, string> = {
 };
 
 const ASPECT_RATIOS = ["16:9", "9:16", "1:1", "4:3", "3:4", "21:9"] as const;
-const VIDEO_TIERS = ["fast", "cinema", "omni"] as const;
+const VIDEO_TIERS = ["fast", "cinema", "looped", "ref", "omni"] as const;
 const ENHANCE_MODES = ["none", "1080p_master", "2k", "4k"] as const;
 
 export const agentDefaultsSchema = z
@@ -844,7 +844,7 @@ function makeUniqueAlias(graph: CanvasGraph, base: string, used: Set<string>): s
 
 /**
  * Builds a deterministic, strictly Zod-valid `PlanCanvasPayload` driven by an AgentPack.
- * Never mutates the graph directly and never triggers execution or billing.
+ * Never mutates the graph directly and never triggers execution.
  */
 export function buildAgentPlanPayload(
   graph: CanvasGraph,

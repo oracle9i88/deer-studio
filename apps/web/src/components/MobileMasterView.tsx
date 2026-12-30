@@ -11,14 +11,14 @@ import { DirectorSidebar } from "./DirectorSidebar";
  * Dedicated Mobile Tab 4:
  * - In Customer Beta mode ("精修与导出"): focuses cleanly on local storyboard preview,
  *   saving portable project bundles (.deer.zip, explicitly NOT video export), A/B sample slider,
- *   and trial feedback — hiding dev/QA ledger & quota jargon.
- * - In Dev/QA mode ("精修与账单"): uses shared `deriveNodeEnhanceStatus` matching `ABComparatorModal`.
+ *   and trial feedback — hiding dev/QA task-log jargon.
+ * - In Dev/QA mode ("精修与任务记录"): uses shared `deriveNodeEnhanceStatus` matching `ABComparatorModal`.
  */
 export const MobileMasterView: React.FC = () => {
-  const { graph, resolvedAssetUrls, runs, updateNodeConfig, requestQuoteForNodes, openABCompare, setOpenModal } =
+  const { graph, resolvedAssetUrls, runs, updateNodeConfig, generateNodes, isSubmitting, openABCompare, setOpenModal } =
     useStudioStore();
   const customerBeta = isCustomerBetaMode();
-  const [subTab, setSubTab] = useState<"enhance" | "ledger">("enhance");
+  const [subTab, setSubTab] = useState<"enhance" | "runs">("enhance");
 
   const master = graph.nodes.find((n) => n.kind === "master");
   const masterCfg = master ? (master.config as MasterNodeConfig) : null;
@@ -42,19 +42,19 @@ export const MobileMasterView: React.FC = () => {
           </button>
           <button
             type="button"
-            onClick={() => setSubTab("ledger")}
+            onClick={() => setSubTab("runs")}
             className={`flex-1 py-1.5 rounded-md text-[13px] font-medium cursor-pointer ${
-              subTab === "ledger" ? "bg-[#1d2521] text-[#f1f4f2]" : "text-[#98a8a0]"
+              subTab === "runs" ? "bg-[#1d2521] text-[#f1f4f2]" : "text-[#98a8a0]"
             }`}
           >
-            任务与账本
+            任务记录
           </button>
         </div>
       )}
 
-      {!customerBeta && subTab === "ledger" ? (
+      {!customerBeta && subTab === "runs" ? (
         <div className="flex-1 min-h-0">
-          <DirectorSidebar forcedTab="ledger" />
+          <DirectorSidebar forcedTab="runs" />
         </div>
       ) : (
         <div className="flex-1 overflow-y-auto p-4 space-y-5 pb-20">
@@ -107,7 +107,7 @@ export const MobileMasterView: React.FC = () => {
                   SeedVR2-7B-Sharp 母带精修与合片
                 </h2>
                 <p className="text-[13px] text-[#98a8a0]">
-                  当前时间线共 {graph.timeline.clips.length} 段。精修与合片保留不可变原片，按叠化后输出成片时长独立计费（离线联调输出标注样片预览）。
+                  当前时间线共 {graph.timeline.clips.length} 段。精修与合片保留不可变原片，按叠化后输出成片时长处理（离线联调输出标注样片预览）。
                 </p>
                 <label className="block space-y-1">
                   <span className="text-[13px] text-[#98a8a0]">选择精修规格</span>
@@ -118,7 +118,7 @@ export const MobileMasterView: React.FC = () => {
                     }
                     className="w-full rounded-md bg-[#0e1210] border border-[#242f2a] px-3 py-2 text-[14px] text-[#f1f4f2]"
                   >
-                    <option value="none">仅叠化合片（0 支）</option>
+                    <option value="none">仅叠化合片</option>
                     <option value="1080p_master">1080p 7B-Sharp 锐化</option>
                     <option value="2k">2K 精修</option>
                     <option value="4k">4K 电影母带</option>
@@ -128,11 +128,12 @@ export const MobileMasterView: React.FC = () => {
                 <div className="flex items-center gap-2 pt-1">
                   <button
                     type="button"
-                    onClick={() => void requestQuoteForNodes([master.id])}
-                    className="flex-1 flex items-center justify-center gap-1.5 py-2 rounded-md bg-[#df9e42] text-[#0b0e0d] text-[14px] font-semibold cursor-pointer"
+                    disabled={isSubmitting}
+                    onClick={() => void generateNodes([master.id])}
+                    className="flex-1 flex items-center justify-center gap-1.5 py-2 rounded-md bg-[#df9e42] text-[#0b0e0d] text-[14px] font-semibold disabled:opacity-60 cursor-pointer"
                   >
                     <Scissors className="w-4 h-4" />
-                    <span>询价并执行</span>
+                    <span>{isSubmitting ? "提交中…" : "执行合片"}</span>
                   </button>
                   <button
                     type="button"

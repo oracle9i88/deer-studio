@@ -29,7 +29,7 @@ export type ProductionStage =
   | "master";
 
 export type AspectRatio = "16:9" | "9:16" | "1:1" | "4:3" | "3:4" | "21:9";
-export type VideoTier = "fast" | "cinema" | "omni";
+export type VideoTier = "fast" | "cinema" | "looped" | "ref" | "omni";
 export type EnhanceMode = "none" | "1080p_master" | "2k" | "4k";
 export type ArtifactVariant = "orig" | "enhanced";
 
@@ -106,6 +106,12 @@ export interface VideoNodeConfig {
   inlineEnhance: EnhanceMode;
   targetFps: 24 | 25;
   autoAntiBlur: boolean;
+  /** v1.7.0 Early-Blend F0-Pin single-frame I2V lock (default true when firstFrame connected). */
+  lockFirstFrame?: boolean;
+  /** v1.7.0 Phase-2 Clean-Audio KV Tail (-48 dB studio floor, default true). */
+  cleanAudioTail?: boolean;
+  /** v1.7.0 Zero-blur temporal HF micro-grain stabilizer (default true). */
+  grainStabilize?: boolean;
   seed?: number;
 }
 
@@ -207,7 +213,6 @@ export interface CanvasGraph {
 
 export interface MediaArtifactMeta {
   artifactId: string;
-  ownerTenantId: string;
   nodeId?: string;
   runId?: string;
   variant: ArtifactVariant;
@@ -226,15 +231,6 @@ export interface MediaArtifactMeta {
   createdAt: number;
 }
 
-export interface FeeReservation {
-  reservationId: string;
-  feeKind: "image" | "video_base" | "enhance" | "merge";
-  weightedMs: number;
-  phase: "reserved" | "settled" | "released";
-  settledAt?: number;
-  releasedAt?: number;
-}
-
 export interface NodeRun {
   runId: string;
   nodeId: string;
@@ -243,16 +239,16 @@ export interface NodeRun {
   intentId: string;
   idempotencyKey: string;
   batchId?: string;
-  approvalId?: string;
-  tenantId: string;
   /** Deterministic content digest of node config + upstream outputs at submission time. */
   inputDigest: string;
   /** Graph contentRevision at submission time. */
   inputRevision: number;
   resolvedRoute: string;
   resolvedModel: string;
-  quotedWeightedMs: number;
-  reservations: FeeReservation[];
+  /** Why the planner changed the requested route (e.g. first/last frame forces omni). */
+  routeChangeReason?: string;
+  /** Enhancement requested with this job ("none" or absent when it produced the original only). */
+  enhanceMode?: EnhanceMode;
   remoteJobId?: string;
   upstreamId?: string;
   status: RunStatus;
@@ -270,8 +266,17 @@ export interface GatewayCapabilities {
   routes: {
     fast: boolean;
     cinema: boolean;
+    looped?: boolean;
     omni: boolean;
     ref: boolean;
+  };
+  v170Features?: {
+    enabled: boolean;
+    cleanAudioKvTail: boolean;
+    earlyBlendF0Pin: boolean;
+    ref2vaMultiRef: boolean;
+    signageTextR1Guard: boolean;
+    grainStabilize: boolean;
   };
   disallowedCombinations: Array<{
     code: string;
@@ -284,7 +289,6 @@ export interface GatewayCapabilities {
     verifiedRatios: AspectRatio[];
   };
   artifactTtlHours: number;
-  priceVersion: string;
 }
 
 export const PORT_COMPATIBILITY: Record<TargetHandle, PortKind> = {

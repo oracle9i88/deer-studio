@@ -13,13 +13,17 @@ import {
 import { getAllAgents, resolveAgentById } from "../src/lib/agentStore";
 import { resolveAppFlavor } from "../src/lib/appMode";
 import { makeContentAddressedAssetId } from "../src/lib/assetStore";
+import { evaluateBackendAffinityForReconcile, resolveModeWhenHealthFails } from "../src/lib/backendAffinity";
 import type { StoredRunRow } from "../src/lib/db";
-import { deriveNodeEnhanceStatus } from "../src/lib/enhanceStatus";
-import { buildSanitizedFeedbackPayload, formatFeedbackShareText } from "../src/lib/feedback";
 import {
-  evaluateLedgerAffinityForReconcile,
-  resolveModeWhenHealthFails,
-} from "../src/lib/ledgerAffinity";
+  planMetaUpgradeToV3,
+  upgradeArtifactRowToV3,
+  upgradeProjectRowToV3,
+  upgradeRunRowToV3,
+} from "../src/lib/dbUpgrade";
+import { deriveNodeEnhanceStatus, requestedEnhance } from "../src/lib/enhanceStatus";
+import { buildSanitizedFeedbackPayload, formatFeedbackShareText } from "../src/lib/feedback";
+import { DEFAULT_LLM_CONFIG, findLlmPreset, LLM_PROVIDER_PRESETS, validateLlmBaseUrl } from "../src/lib/llmProviders";
 import { applySemanticUndoDelta, computeProposalUndoDelta } from "../src/lib/projectTx";
 import {
   buildStoryboardPlaybackPlan,
@@ -40,13 +44,13 @@ describe("Deer Studio Web Invariants (Content-Addressed Assets & Semantic Propos
     const shaB = await sha256Hex(bytesB);
     expect(shaA).not.toBe(shaB);
 
-    const keyA = makeContentAddressedAssetId("tenant_alpha", shaA);
-    const keyB = makeContentAddressedAssetId("tenant_alpha", shaB);
-    const keyBetaSameBytes = makeContentAddressedAssetId("tenant_beta", shaA);
+    const keyA = makeContentAddressedAssetId(shaA);
+    const keyB = makeContentAddressedAssetId(shaB);
 
     expect(keyA).not.toBe(keyB);
-    expect(keyA).not.toBe(keyBetaSameBytes);
-    expect(keyA).toBe(`cas_tenant_alpha_${shaA}`);
+    expect(keyA).toBe(`cas_${shaA}`);
+    // Same bytes, same key: one workspace, so identical media is stored once.
+    expect(makeContentAddressedAssetId(shaA)).toBe(keyA);
   });
 
   test("Semantic proposal undo reverses ONLY the proposal while preserving subsequent manual timeline clips & monotonically incrementing revision", () => {
@@ -129,20 +133,15 @@ describe("Deer Studio Web Invariants (Content-Addressed Assets & Semantic Propos
       op: "video",
       intentId: "intent_1",
       idempotencyKey: "idem_1",
-      tenantId: "tenant_alpha",
       inputDigest: "d1",
       inputRevision: 1,
       resolvedRoute: "omni",
       resolvedModel: "minimax-h3-omni",
-      quotedWeightedMs: 37_500,
-      reservations: [
-        { reservationId: "r1", feeKind: "video_base", weightedMs: 30_000, phase: "settled" },
-        { reservationId: "r2", feeKind: "enhance", weightedMs: 7_500, phase: "released" },
-      ],
+      enhanceMode: "4k",
       status: "succeeded",
       progress: 100,
       artifactIds: { orig: "art_orig_5s_v2" },
-      error: "原片生成成功并已保留；精修阶段失败，精修费用已单独释放退回。",
+      error: "原片生成成功并已保留；精修阶段失败，可单独重试精修。",
       createdAt: 1000,
       updatedAt: 1000,
     };
@@ -159,8 +158,6 @@ describe("Deer Studio Web Invariants (Content-Addressed Assets & Semantic Propos
       op: "enhance",
       intentId: "intent_2",
       idempotencyKey: "idem_2",
-      quotedWeightedMs: 7_500,
-      reservations: [{ reservationId: "r3", feeKind: "enhance", weightedMs: 7_500, phase: "reserved" }],
       status: "running",
       progress: 45,
       artifactIds: { orig: "art_orig_5s_v2" },
@@ -183,71 +180,128 @@ describe("Deer Studio Web Invariants (Content-Addressed Assets & Semantic Propos
       runId: "run_v1_orig",
       nodeId: vid1.id,
       nodeAlias: vid1.alias,
-      reservations: [{ reservationId: "r4", feeKind: "video_base", weightedMs: 30_000, phase: "settled" }],
+      enhanceMode: "none",
       artifactIds: { orig: "art_orig_v1" },
       error: undefined,
     };
     vid1.activeRunId = origOnlyRun.runId;
     const unreqState = deriveNodeEnhanceStatus({ node: vid1, runs: [origOnlyRun], projectId: g.projectId });
     expect(unreqState.state).toBe("unrequested");
+
+    expect(requestedEnhance(failedRun)).toBe(true);
+    expect(requestedEnhance(runningRetry)).toBe(true);
+    expect(requestedEnhance(origOnlyRun)).toBe(false);
   });
 
-  test("Codex P0-1: Strict ledger affinity blocks silent fallback to local-demo and rejects reconciliation from wrong/unreachable/unknown ledgers", () => {
-    // 1. Health failure AFTER BFF was used or with BFF-bound runs MUST enter `bff-unreachable`, NEVER `local-demo`!
-    expect(resolveModeWhenHealthFails({ hasPreviousBffMeta: true, hasBffBoundRuns: false })).toBe(
-      "bff-unreachable",
+  test("Backend affinity: only the backend that accepted a job may say it was never accepted", () => {
+    // Health failure after the BFF was used, or with BFF-bound runs, enters `bff-unreachable`, never `local-demo`.
+    expect(resolveModeWhenHealthFails({ hasPreviousBffMeta: true, hasBffBoundRuns: false })).toBe("bff-unreachable");
+    expect(resolveModeWhenHealthFails({ hasPreviousBffMeta: false, hasBffBoundRuns: true })).toBe("bff-unreachable");
+    expect(resolveModeWhenHealthFails({ hasPreviousBffMeta: false, hasBffBoundRuns: false })).toBe("local-demo");
+
+    const check = (activeMode: "sqlite-bff" | "bff-unreachable" | "local-demo", activeInstanceId: string | null, env?: "sqlite-bff" | "local-demo", id?: string) =>
+      evaluateBackendAffinityForReconcile({ activeMode, activeInstanceId, expectedBackendEnv: env, expectedInstanceId: id });
+
+    // A row with no binding stays unknown.
+    expect(check("sqlite-bff", "bff_1").allowed).toBe(false);
+    // The BFF is down: the local demo backend must not answer for it.
+    expect(check("bff-unreachable", null, "sqlite-bff", "bff_1").allowed).toBe(false);
+    expect(check("local-demo", "local_demo_1", "sqlite-bff", "bff_1").allowed).toBe(false);
+    // A different SQLite file (new instance id) is refused.
+    expect(check("sqlite-bff", "bff_NEW_EMPTY", "sqlite-bff", "bff_ORIGINAL").allowed).toBe(false);
+    // The exact backend is allowed.
+    expect(check("sqlite-bff", "bff_ORIGINAL", "sqlite-bff", "bff_ORIGINAL")).toEqual({ allowed: true, target: "sqlite-bff" });
+    expect(check("local-demo", "local_demo_1", "local-demo", "local_demo_1")).toEqual({ allowed: true, target: "local-demo" });
+    expect(check("local-demo", "local_demo_2", "local-demo", "local_demo_1").allowed).toBe(false);
+  });
+
+  test("IndexedDB v3 upgrade folds both former workspaces into one and drops every fee and tenant field", () => {
+    const project: Record<string, unknown> = { projectId: "p1", tenantId: "tenant_beta", graph: {}, updatedAt: 1 };
+    upgradeProjectRowToV3(project);
+    expect(project).toEqual({ projectId: "p1", graph: {}, updatedAt: 1 });
+
+    const run: Record<string, unknown> = {
+      runId: "r1",
+      projectId: "p1",
+      tenantId: "tenant_alpha",
+      ledgerEnv: "sqlite-bff",
+      ledgerInstanceId: "bff_ledger_abc",
+      approvalId: "apr_1",
+      quotedWeightedMs: 37_500,
+      reservations: [{ feeKind: "video_base" }, { feeKind: "enhance" }],
+      status: "succeeded",
+    };
+    upgradeRunRowToV3(run);
+    expect(run).toEqual({
+      runId: "r1",
+      projectId: "p1",
+      backendEnv: "sqlite-bff",
+      backendInstanceId: "bff_ledger_abc",
+      enhanceMode: "4k",
+      status: "succeeded",
+    });
+    const plain: Record<string, unknown> = { runId: "r2", reservations: [{ feeKind: "video_base" }] };
+    upgradeRunRowToV3(plain);
+    expect(plain).toEqual({ runId: "r2" });
+
+    const artifact: Record<string, unknown> = { artifactId: "a1", tenantId: "tenant_alpha", meta: { ownerTenantId: "tenant_alpha", mediaKind: "video" } };
+    upgradeArtifactRowToV3(artifact);
+    expect(artifact).toEqual({ artifactId: "a1", meta: { mediaKind: "video" } });
+
+    const plan = planMetaUpgradeToV3(
+      [
+        { key: "custom_agents_v1::tenant_beta", value: [{ id: "agent_b" }, { id: "agent_shared", from: "beta" }], updatedAt: 1 },
+        { key: "custom_agents_v1::tenant_alpha", value: [{ id: "agent_a" }, { id: "agent_shared", from: "alpha" }], updatedAt: 1 },
+        { key: "active_agent_id_v1::tenant_beta", value: "agent_b", updatedAt: 1 },
+        { key: "active_agent_id_v1::tenant_alpha", value: "agent_a", updatedAt: 1 },
+        { key: "cached_usage_tenant_alpha", value: { quota: 1 }, updatedAt: 1 },
+        { key: "last_bff_ledger_v1", value: { ledgerInstanceId: "bff_ledger_abc", lastSeenAt: 42 }, updatedAt: 1 },
+        { key: "unrelated_setting", value: true, updatedAt: 1 },
+      ],
+      1000,
     );
-    expect(resolveModeWhenHealthFails({ hasPreviousBffMeta: false, hasBffBoundRuns: true })).toBe(
-      "bff-unreachable",
-    );
-    expect(resolveModeWhenHealthFails({ hasPreviousBffMeta: false, hasBffBoundRuns: false })).toBe(
-      "local-demo",
-    );
+    expect(plan.remove.sort()).toEqual([
+      "active_agent_id_v1::tenant_alpha",
+      "active_agent_id_v1::tenant_beta",
+      "cached_usage_tenant_alpha",
+      "custom_agents_v1::tenant_alpha",
+      "custom_agents_v1::tenant_beta",
+      "last_bff_ledger_v1",
+    ]);
+    const put = Object.fromEntries(plan.put.map((r) => [r.key, r.value]));
+    expect((put.custom_agents_v1 as Array<{ id: string }>).map((a) => a.id).sort()).toEqual(["agent_a", "agent_b", "agent_shared"]);
+    expect(put.active_agent_id_v1).toBe("agent_a");
+    expect(put.last_bff_backend_v1).toEqual({ instanceId: "bff_ledger_abc", lastSeenAt: 42 });
+  });
 
-    // 2. Missing origin metadata (legacy row without ledgerInstanceId) MUST be refused (keep unknown)!
-    const legacyRefused = evaluateLedgerAffinityForReconcile({
-      activeMode: "sqlite-bff",
-      activeLedgerInstanceId: "bff_ledger_1",
-      expectedLedgerEnv: undefined,
-      expectedLedgerInstanceId: undefined,
-    });
-    expect(legacyRefused.allowed).toBe(false);
+  test("Bring-your-own-key: presets are OpenAI-compatible https endpoints and base URLs cannot smuggle secrets", () => {
+    for (const p of LLM_PROVIDER_PRESETS) {
+      if (p.id === "custom") {
+        expect(p.baseUrl).toBe("");
+        continue;
+      }
+      const v = validateLlmBaseUrl(p.baseUrl);
+      expect(v.ok).toBe(true);
+      expect(p.baseUrl.startsWith("https://")).toBe(true);
+    }
+    expect(DEFAULT_LLM_CONFIG.apiKey).toBe("");
+    expect(findLlmPreset("no-such-provider").id).toBe("custom");
 
-    // 3. BFF unreachable -> refused (NEVER let local-demo claim "未扣费"!)
-    const offlineRefused = evaluateLedgerAffinityForReconcile({
-      activeMode: "bff-unreachable",
-      activeLedgerInstanceId: null,
-      expectedLedgerEnv: "sqlite-bff",
-      expectedLedgerInstanceId: "bff_ledger_1",
-    });
-    expect(offlineRefused.allowed).toBe(false);
-
-    // 4. Local-demo active while order belongs to SQLite BFF -> refused!
-    const crossEnvRefused = evaluateLedgerAffinityForReconcile({
-      activeMode: "local-demo",
-      activeLedgerInstanceId: "demo_ledger_1",
-      expectedLedgerEnv: "sqlite-bff",
-      expectedLedgerInstanceId: "bff_ledger_1",
-    });
-    expect(crossEnvRefused.allowed).toBe(false);
-
-    // 5. Different SQLite DB file (different ledgerInstanceId) -> refused!
-    const differentDbRefused = evaluateLedgerAffinityForReconcile({
-      activeMode: "sqlite-bff",
-      activeLedgerInstanceId: "bff_ledger_NEW_EMPTY",
-      expectedLedgerEnv: "sqlite-bff",
-      expectedLedgerInstanceId: "bff_ledger_ORIGINAL",
-    });
-    expect(differentDbRefused.allowed).toBe(false);
-
-    // 6. Exact same `(sqlite-bff, bff_ledger_ORIGINAL)` -> allowed!
-    const exactMatch = evaluateLedgerAffinityForReconcile({
-      activeMode: "sqlite-bff",
-      activeLedgerInstanceId: "bff_ledger_ORIGINAL",
-      expectedLedgerEnv: "sqlite-bff",
-      expectedLedgerInstanceId: "bff_ledger_ORIGINAL",
-    });
-    expect(exactMatch).toEqual({ allowed: true, target: "sqlite-bff" });
+    expect(validateLlmBaseUrl("https://api.example.com/v1/")).toEqual({ ok: true, url: "https://api.example.com/v1" });
+    expect(validateLlmBaseUrl("http://localhost:11434/v1")).toEqual({ ok: true, url: "http://localhost:11434/v1" });
+    expect(validateLlmBaseUrl("http://127.0.0.1:1234/v1").ok).toBe(true);
+    for (const bad of [
+      "",
+      "not a url",
+      "http://api.example.com/v1",
+      "ftp://api.example.com",
+      "https://user:pass@api.example.com/v1",
+      "https://api.example.com/v1?key=sk-123",
+      "https://api.example.com/v1#sk-123",
+      "javascript:alert(1)",
+    ]) {
+      expect(validateLlmBaseUrl(bad).ok).toBe(false);
+    }
   });
 
   test("M2 Android Customer Beta: flavor isolation, storyboard playback trim/xfade responsiveness, and sanitized feedback formatting", () => {

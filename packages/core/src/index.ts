@@ -1,7 +1,7 @@
 export * from "./brand";
 export * from "./schema";
 export * from "./camera";
-export * from "./pricing";
+export * from "./routing";
 export * from "./director";
 export * from "./agents";
 export * from "./mockGateway";
@@ -9,3 +9,4 @@ export * from "./keyCheck";
 export * from "./exportImport";
 export * from "./demoProject";
 export * from "./graphWire";
+export * from "./bffAccess";
