@@ -484,6 +484,14 @@ export class SqliteBffStore {
         WHERE artifact_id LIKE 'art_enh_%' AND variant = 'orig';
       `);
 
+      // Verify referential integrity BEFORE commit: throwing here rolls back every table rebuild
+      // AND the user_version bump, so a bad migration is retried (and rejected) on every start
+      // instead of being committed once and then skipped forever.
+      const fkViolations = this.db.query<Record<string, unknown>, []>(`PRAGMA foreign_key_check`).all();
+      if (fkViolations.length > 0) {
+        throw new Error(`SQLite foreign_key_check failed during migration: ${JSON.stringify(fkViolations[0])}`);
+      }
+
       this.db.exec(`PRAGMA user_version = ${CURRENT_SCHEMA_VERSION};`);
     });
 
@@ -493,10 +501,6 @@ export class SqliteBffStore {
         migrateTx.immediate();
       } finally {
         this.db.exec(`PRAGMA foreign_keys = ON;`);
-      }
-      const fkViolations = this.db.query<Record<string, unknown>, []>(`PRAGMA foreign_key_check`).all();
-      if (fkViolations.length > 0) {
-        throw new Error(`SQLite foreign_key_check failed after migration: ${JSON.stringify(fkViolations[0])}`);
       }
     }
   }

@@ -1,6 +1,8 @@
 import { Hono, type MiddlewareHandler } from "hono";
+import { bodyLimit } from "hono/body-limit";
 import { z } from "zod";
 import {
+  canvasGraphWireSchema,
   inspectApiKeySafely,
   type CanvasGraph,
   type ChaosMode,
@@ -18,6 +20,9 @@ export interface BffServerOptions {
   /** Enables deterministic `/api/batches/:id/advance` endpoint in offline-mock mode ONLY. */
   allowOfflineTestHelpers?: boolean;
 }
+
+/** Largest accepted request body; matches the 8 MiB portable manifest cap. */
+export const MAX_BFF_BODY_BYTES = 8 * 1024 * 1024;
 
 const DEFAULT_ORIGINS = [
   "http://127.0.0.1:4178",
@@ -44,7 +49,7 @@ const enhanceSpecSchema = z.object({
 });
 
 const quoteBodySchema = z.object({
-  graph: z.record(z.string(), z.unknown()),
+  graph: canvasGraphWireSchema,
   nodeIds: z.array(z.string().min(1)).min(1),
   enhanceSpecs: z.record(z.string(), enhanceSpecSchema).optional(),
 });
@@ -55,7 +60,7 @@ const approvalBodySchema = z.object({
 });
 
 const submitBatchBodySchema = z.object({
-  graph: z.record(z.string(), z.unknown()),
+  graph: canvasGraphWireSchema,
   approvalId: z.string().min(1).optional(),
   quoteToken: z.string().min(1).optional(),
   idempotencyKey: z.string().min(4).max(160),
@@ -165,6 +170,16 @@ export function createBffApp(store: SqliteBffStore, options: BffServerOptions = 
     await next();
   });
 
+  // Reject oversized bodies before any JSON parsing (runs after CORS so the 413 stays readable).
+  app.use(
+    "/api/*",
+    bodyLimit({
+      maxSize: MAX_BFF_BODY_BYTES,
+      onError: (c) =>
+        c.json({ ok: false, code: "PAYLOAD_TOO_LARGE", message: "请求体超过 BFF 8 MB 上限。" }, 413),
+    }),
+  );
+
   // Public health & capabilities endpoints (zero secrets; exposes persistent ledgerInstanceId for strict P0-1 affinity!)
   app.get("/api/health", (c) =>
     c.json({
@@ -189,8 +204,10 @@ export function createBffApp(store: SqliteBffStore, options: BffServerOptions = 
   // Authenticated tenant middleware for all stateful/billing endpoints
   const requireTenant: MiddlewareHandler<BffEnv> = async (c, next) => {
     const token = parseBearerToken(c.req.header("Authorization"));
-    const tenantId = token ? tokenMap[token] : undefined;
-    if (!tenantId) {
+    // Own-property lookup only: tokens such as "constructor" or "__proto__" must never
+    // resolve to Object.prototype members and slip past authentication.
+    const tenantId = token && Object.hasOwn(tokenMap, token) ? tokenMap[token] : undefined;
+    if (typeof tenantId !== "string" || !tenantId) {
       return c.json(
         { ok: false, code: "UNAUTHORIZED", message: "缺少或无效的访问令牌，请在引擎配置中验证。" },
         401,
