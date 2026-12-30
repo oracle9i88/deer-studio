@@ -19,7 +19,7 @@ const customerBetaBuild = process.env.VITE_DEER_APP_FLAVOR === "customer-beta";
 const BUILD_CSP = [
   "img-src 'self' blob: data:",
   "media-src 'self' blob: data:",
-  customerBetaBuild ? "connect-src 'self'" : "connect-src 'self' https: http://localhost:* http://127.0.0.1:*",
+  customerBetaBuild ? "connect-src 'self' https:" : "connect-src 'self' https: http://localhost:* http://127.0.0.1:*",
   "object-src 'none'",
   "base-uri 'self'",
 ].join("; ");

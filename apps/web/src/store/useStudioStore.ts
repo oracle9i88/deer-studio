@@ -43,6 +43,8 @@ import {
 } from "@/lib/assetStore";
 import { studioDb, type StoredProjectRow, type StoredRunRow } from "@/lib/db";
 import {
+  activateLiveH3Backend,
+  deactivateLiveH3Backend,
   detectGatewayTransport,
   getActiveBackendInfo,
   notifyStudioTabs,
@@ -52,6 +54,7 @@ import {
   type ActiveBackendInfo,
   type GatewayTransportMode,
 } from "@/lib/gatewayClient";
+import { connectLiveH3 } from "@/lib/liveH3Direct";
 import { DEFAULT_LLM_CONFIG, type LlmConfig } from "@/lib/llmProviders";
 import { newExecutionIntentId } from "@/lib/persistentGateway";
 import {
@@ -156,6 +159,8 @@ export interface StudioState {
   hydrate: () => Promise<void>;
   refreshGatewayAndRuns: () => Promise<void>;
   reconnectBackend: () => Promise<void>;
+  connectLiveH3Engine: (baseUrl: string, apiKey: string) => Promise<{ ok: boolean; message: string }>;
+  disconnectLiveH3Engine: () => Promise<void>;
   logoutAndClearMemory: () => void;
   setMemoryCredentials: (patch: {
     bffToken?: string;
@@ -628,10 +633,32 @@ export const useStudioStore = create<StudioState>((set, get) => {
         await get().refreshGatewayAndRuns();
         await get().reconcilePendingRuns(true);
         get().pushToast("success", `已重新连接原 BFF 任务后端（${info.instanceId}）。`);
+      } else if (info.mode === "live-h3") {
+        await get().refreshGatewayAndRuns();
+        get().pushToast("success", `已连接 MiniMax-H3 v${info.liveCapabilities?.version ?? "1.7.0"} 实时算力。`);
       } else {
         await get().refreshGatewayAndRuns();
         get().pushToast("warning", `原任务后端仍不可达（${info.error ?? "请确认 BFF 已启动"}），离线编辑不受影响。`);
       }
+    },
+
+    connectLiveH3Engine: async (baseUrl, apiKey) => {
+      const res = await connectLiveH3(baseUrl, apiKey);
+      if (!res.ok) {
+        return { ok: false, message: res.reason };
+      }
+      const info = activateLiveH3Backend(res, apiKey, true);
+      set({ backendMode: info.mode, backendInfo: info });
+      const msg = `已直连 MiniMax-H3 v${res.capabilities.version}（${res.tenantName}，原生 1080p${res.capabilities.dualTp4Pool ? " · 双并发" : ""}）。`;
+      get().pushToast("success", msg);
+      return { ok: true, message: msg };
+    },
+
+    disconnectLiveH3Engine: async () => {
+      clearPollTimers();
+      const info = await deactivateLiveH3Backend();
+      set({ backendMode: info.mode, backendInfo: info });
+      get().pushToast("info", "已断开 H3 算力直连并清除本机密钥，切回离线样片模式。");
     },
 
     hydrate: async () => {

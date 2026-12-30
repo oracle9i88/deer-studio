@@ -15,7 +15,7 @@ export interface StoredProjectRow {
   updatedAt: number;
 }
 
-export type BackendEnv = "sqlite-bff" | "local-demo";
+export type BackendEnv = "sqlite-bff" | "local-demo" | "live-h3";
 
 export interface StoredRunRow extends NodeRun {
   projectId: string;

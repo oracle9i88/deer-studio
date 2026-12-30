@@ -4,8 +4,8 @@
  * execute the exact same checks.
  */
 
-export type BackendEnv = "sqlite-bff" | "local-demo";
-export type GatewayTransportMode = "sqlite-bff" | "bff-unreachable" | "local-demo";
+export type BackendEnv = "sqlite-bff" | "local-demo" | "live-h3";
+export type GatewayTransportMode = "sqlite-bff" | "bff-unreachable" | "local-demo" | "live-h3";
 
 export interface BackendAffinityCheckInput {
   activeMode: GatewayTransportMode;
@@ -62,6 +62,20 @@ export function evaluateBackendAffinityForReconcile(
       };
     }
     return { allowed: true, target: "sqlite-bff" };
+  }
+
+  if (input.expectedBackendEnv === "live-h3") {
+    if (
+      input.activeMode !== "live-h3" ||
+      !input.activeInstanceId ||
+      input.activeInstanceId !== input.expectedInstanceId
+    ) {
+      return {
+        allowed: false,
+        reason: "原 MiniMax-H3 直连网关未连接或地址已变更，已保持待核对状态。",
+      };
+    }
+    return { allowed: true, target: "live-h3" };
   }
 
   if (

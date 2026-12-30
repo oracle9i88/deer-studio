@@ -26,6 +26,11 @@ import { buildSanitizedFeedbackPayload, formatFeedbackShareText } from "../src/l
 import { DEFAULT_LLM_CONFIG, findLlmPreset, LLM_PROVIDER_PRESETS, validateLlmBaseUrl } from "../src/lib/llmProviders";
 import { applySemanticUndoDelta, computeProposalUndoDelta } from "../src/lib/projectTx";
 import {
+  connectLiveH3,
+  DEFAULT_LIVE_H3_URL,
+  validateLiveH3BaseUrl,
+} from "../src/lib/liveH3Direct";
+import {
   buildStoryboardPlaybackPlan,
   samplePlaybackFrameAt,
 } from "../src/lib/storyboardPlayback";
@@ -354,8 +359,8 @@ describe("Deer Studio Web Invariants (Content-Addressed Assets & Semantic Propos
         selectedShotTitle: "视频段 2 · 镜 2→3",
       },
     });
-    expect(payload.version).toBe("0.2.0-beta.3");
-    expect(payload.build).toBe(20004);
+    expect(payload.version).toBe("0.2.0-beta.4");
+    expect(payload.build).toBe(20005);
     expect(payload.appId).toBe("studio.deer.app.beta");
     expect(payload.autoAttachedProjectOrSecrets).toBe(false);
 
@@ -375,7 +380,7 @@ describe("Deer Studio Web Invariants (Content-Addressed Assets & Semantic Propos
       },
       context: { pageLabel: "分镜流", selectedShotTitle: "视频段 2 · 镜 2→3" },
     });
-    expect(shareText).toContain("0.2.0-beta.3 (build 20004)");
+    expect(shareText).toContain("0.2.0-beta.4 (build 20005)");
     expect(shareText).toContain("studio·deer·app·beta");
     expect(shareText).not.toContain("studio.deer.app.beta");
     expect(shareText).toContain("所在页面：分镜流 / 视频段 2 · 镜 2→3");
@@ -466,5 +471,59 @@ describe("Deer Studio Web Invariants (Content-Addressed Assets & Semantic Propos
     expect(findInvalidTimelineClips(repairedClips)).toHaveLength(0);
     expect(repairedClips[3]!.trimStartSec).toBe(0);
     expect(repairedClips[3]!.trimEndSec).toBe(0.5);
+  });
+
+  test("M2 beta.4 Direct Live H3 v1.7.0: URL guard, capability sync (enhance disabled), and live-h3 backend affinity", async () => {
+    expect(validateLiveH3BaseUrl(DEFAULT_LIVE_H3_URL)).toEqual({ ok: true, url: DEFAULT_LIVE_H3_URL });
+    expect(validateLiveH3BaseUrl("http://1.95.69.170/h3-api").ok).toBe(false);
+    expect(validateLiveH3BaseUrl("https://user:pass@1.95.69.170/h3-api").ok).toBe(false);
+    expect(validateLiveH3BaseUrl("https://1.95.69.170/h3-api?key=1").ok).toBe(false);
+
+    const mockFetch = (async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith("/v1/capabilities")) {
+        return new Response(
+          JSON.stringify({
+            version: "1.7.0",
+            routes: { fast: true, cinema: true, looped: true, ref: true, omni: false },
+            route_concurrency: { fast: 2, cinema: 2, looped: 2, ref: 2, omni: 0 },
+            v170_features: { dual_tp4_pool: true, early_blend_f0_pin: true, clean_audio_kv_tail: true },
+            enhance: { enabled: false },
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      return new Response(JSON.stringify({ tenant: "beta_01", name: "内测席位 #1" }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    }) as typeof fetch;
+
+    const conn = await connectLiveH3(DEFAULT_LIVE_H3_URL, "sk-h3-test-valid-key", mockFetch);
+    expect(conn.ok).toBe(true);
+    if (conn.ok) {
+      expect(conn.capabilities.version).toBe("1.7.0");
+      expect(conn.capabilities.enhanceEnabled).toBe(false);
+      expect(conn.capabilities.dualTp4Pool).toBe(true);
+      expect(conn.capabilities.routes.ref).toBe(true);
+      expect(conn.tenantName).toBe("内测席位 #1");
+    }
+
+    expect(
+      evaluateBackendAffinityForReconcile({
+        activeMode: "live-h3",
+        activeInstanceId: "live_h3_1.95.69.170",
+        expectedBackendEnv: "live-h3",
+        expectedInstanceId: "live_h3_1.95.69.170",
+      }),
+    ).toEqual({ allowed: true, target: "live-h3" });
+    expect(
+      evaluateBackendAffinityForReconcile({
+        activeMode: "local-demo",
+        activeInstanceId: "demo_1",
+        expectedBackendEnv: "live-h3",
+        expectedInstanceId: "live_h3_1.95.69.170",
+      }).allowed,
+    ).toBe(false);
   });
 });

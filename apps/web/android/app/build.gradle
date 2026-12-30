@@ -18,8 +18,8 @@ def resolvedStorePassword = System.getenv("DEER_KEYSTORE_PASSWORD") ?: signingPr
 def resolvedKeyAlias = System.getenv("DEER_KEY_ALIAS") ?: signingProps.getProperty("keyAlias")
 def resolvedKeyPassword = System.getenv("DEER_KEY_PASSWORD") ?: signingProps.getProperty("keyPassword")
 
-def deerVersionCode = (project.findProperty("deerVersionCode") ?: "20004").toString().toInteger()
-def deerVersionName = (project.findProperty("deerVersionName") ?: "0.2.0-beta.3").toString()
+def deerVersionCode = (project.findProperty("deerVersionCode") ?: "20005").toString().toInteger()
+def deerVersionName = (project.findProperty("deerVersionName") ?: "0.2.0-beta.4").toString()
 
 android {
     namespace = "studio.deer.app.beta"

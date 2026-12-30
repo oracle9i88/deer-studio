@@ -9,6 +9,7 @@ import { studioDb, type StoredArtifactRow } from "./db";
 export const ASSET_URI_PREFIX = "asset://";
 
 const sessionObjectUrls = new Map<string, string>();
+const sessionMimeTypes = new Map<string, string>();
 
 export function isAssetUri(url?: string): boolean {
   return Boolean(url && url.startsWith(ASSET_URI_PREFIX));
@@ -38,6 +39,7 @@ export function revokeAllSessionAssetUrls(): void {
     }
   }
   sessionObjectUrls.clear();
+  sessionMimeTypes.clear();
 }
 
 export async function resolveRenderableUrl(uriOrUrl?: string): Promise<string | undefined> {
@@ -53,7 +55,22 @@ export async function resolveRenderableUrl(uriOrUrl?: string): Promise<string | 
   if (!row || !row.blob) return undefined;
   const objUrl = URL.createObjectURL(row.blob);
   sessionObjectUrls.set(cacheKey, objUrl);
+  sessionMimeTypes.set(cacheKey, row.meta.mimeType || row.blob.type || "");
   return objUrl;
+}
+
+export function getCachedRenderableMime(uriOrUrl?: string): string {
+  if (!uriOrUrl) return "";
+  const assetId = extractAssetId(uriOrUrl);
+  if (assetId) return sessionMimeTypes.get(assetId) ?? "";
+  if (/\.mp4($|\?)/i.test(uriOrUrl)) return "video/mp4";
+  return "";
+}
+
+export function isVideoMediaUrl(uriOrUrl?: string): boolean {
+  const mime = getCachedRenderableMime(uriOrUrl);
+  if (mime.startsWith("video/")) return true;
+  return Boolean(uriOrUrl && /\.mp4($|\?)/i.test(uriOrUrl));
 }
 
 /**

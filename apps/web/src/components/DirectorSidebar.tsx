@@ -41,6 +41,8 @@ export const DirectorSidebar: React.FC<{ forcedTab?: "director" | "inspector" | 
   const {
     graph,
     runs,
+    backendMode,
+    backendInfo,
     selectedNodeId,
     rightTab,
     setRightTab,
@@ -571,29 +573,36 @@ export const DirectorSidebar: React.FC<{ forcedTab?: "director" | "inspector" | 
                           ))}
                         </select>
                       </label>
-                      <label className="block space-y-1">
-                        <span className="text-[13px] text-[#98a8a0]">内联 7B-Sharp 精修</span>
-                        <select
-                          value={cfg.inlineEnhance}
-                          onChange={(e) =>
-                            updateNodeConfig(selectedNode.id, { inlineEnhance: e.target.value as EnhanceMode })
-                          }
-                          className="w-full rounded-md bg-[#161d1a] border border-[#242f2a] px-2.5 py-2 text-[14px] text-[#f1f4f2]"
-                        >
-                          <option value="none">关闭（原生 1080p）</option>
-                          <option value="1080p_master">1080p 锐化 (+0.8×)</option>
-                          <option value="2k">2K 精修 (+1.0×)</option>
-                          <option value="4k">4K 母带 (+1.5×)</option>
-                        </select>
-                      </label>
+                      {(!backendInfo.liveCapabilities || backendInfo.liveCapabilities.enhanceEnabled) && !customerBeta ? (
+                        <label className="block space-y-1">
+                          <span className="text-[13px] text-[#98a8a0]">内联 7B-Sharp 精修</span>
+                          <select
+                            value={cfg.inlineEnhance}
+                            onChange={(e) =>
+                              updateNodeConfig(selectedNode.id, { inlineEnhance: e.target.value as EnhanceMode })
+                            }
+                            className="w-full rounded-md bg-[#161d1a] border border-[#242f2a] px-2.5 py-2 text-[14px] text-[#f1f4f2]"
+                          >
+                            <option value="none">关闭（原生 1080p）</option>
+                            <option value="1080p_master">1080p 锐化</option>
+                            <option value="2k">2K 精修</option>
+                            <option value="4k">4K 母带</option>
+                          </select>
+                        </label>
+                      ) : (
+                        <div className="rounded-md bg-[#131a17] border border-[#242f2a] px-2.5 py-2 text-[12px] text-[#98a8a0]">
+                          输出规格：<strong className="text-[#f1f4f2]">原生 1080p 电影直出</strong>
+                          {backendInfo.liveCapabilities?.enhanceEnabled === false ? "（2K/4K 精修已下线）" : ""}
+                        </div>
+                      )}
                     </div>
-                    {!customerBeta && cfg.ratio !== "16:9" && cfg.inlineEnhance !== "none" && (
+                    {!customerBeta && (!backendInfo.liveCapabilities || backendInfo.liveCapabilities.enhanceEnabled) && cfg.ratio !== "16:9" && cfg.inlineEnhance !== "none" && (
                       <div className="p-2.5 rounded-md bg-[#d15b4b]/15 border border-[#d15b4b]/50 text-[13px] text-[#f0a599]">
                         当前精修仅开放 16:9；{cfg.ratio} 竖屏/方片需待 SeedVR2 v2.1.0 补边裁剪实测通过后放行。
                       </div>
                     )}
                     <div className="flex items-center gap-2 pt-1">
-                      {customerBeta ? (
+                      {customerBeta && backendMode !== "live-h3" ? (
                         <button
                           type="button"
                           onClick={() => {
@@ -613,7 +622,7 @@ export const DirectorSidebar: React.FC<{ forcedTab?: "director" | "inspector" | 
                           className="flex-1 flex items-center justify-center gap-1.5 py-2 rounded-md bg-[#df9e42] text-[#0b0e0d] text-[14px] font-semibold hover:bg-[#eab05c] disabled:opacity-60 disabled:cursor-wait cursor-pointer"
                         >
                           <Play className="w-4 h-4" />
-                          <span>{isSubmitting ? "提交中…" : "生成"}</span>
+                          <span>{isSubmitting ? "提交中…" : backendMode === "live-h3" ? "真机生成 1080p" : "生成"}</span>
                         </button>
                       )}
                       {selectedNode.enhancedPreviewUrl && (
@@ -635,25 +644,29 @@ export const DirectorSidebar: React.FC<{ forcedTab?: "director" | "inspector" | 
                 const cfg = selectedNode.config as MasterNodeConfig;
                 return (
                   <div className="space-y-3">
-                    <label className="block space-y-1">
-                      <span className="text-[13px] text-[#98a8a0]">
-                        {customerBeta
-                          ? "预设输出精修规格（接入真实算力后生效）"
-                          : "独立精修档位（按叠化后输出成片时长处理，校验全部源片段画幅）"}
-                      </span>
-                      <select
-                        value={cfg.enhanceMode}
-                        onChange={(e) =>
-                          updateNodeConfig(selectedNode.id, { enhanceMode: e.target.value as EnhanceMode })
-                        }
-                        className="w-full rounded-md bg-[#161d1a] border border-[#242f2a] px-2.5 py-2 text-[14px] text-[#f1f4f2]"
-                      >
-                        <option value="none">仅无损叠化合片</option>
-                        <option value="1080p_master">合片 + 1080p 7B-Sharp 精修</option>
-                        <option value="2k">合片 + 2K 精修</option>
-                        <option value="4k">合片 + 4K 精修</option>
-                      </select>
-                    </label>
+                    {backendInfo.liveCapabilities?.enhanceEnabled === false || customerBeta ? (
+                      <div className="p-2.5 rounded-md bg-[#131a17] border border-[#242f2a] text-[12px] text-[#98a8a0]">
+                        当前集群专注原生 1080p 电影直出（2K/4K 精修已下线）。
+                      </div>
+                    ) : (
+                      <label className="block space-y-1">
+                        <span className="text-[13px] text-[#98a8a0]">
+                          独立精修档位（按叠化后输出成片时长处理，校验全部源片段画幅）
+                        </span>
+                        <select
+                          value={cfg.enhanceMode}
+                          onChange={(e) =>
+                            updateNodeConfig(selectedNode.id, { enhanceMode: e.target.value as EnhanceMode })
+                          }
+                          className="w-full rounded-md bg-[#161d1a] border border-[#242f2a] px-2.5 py-2 text-[14px] text-[#f1f4f2]"
+                        >
+                          <option value="none">仅无损叠化合片</option>
+                          <option value="1080p_master">合片 + 1080p 7B-Sharp 精修</option>
+                          <option value="2k">合片 + 2K 精修</option>
+                          <option value="4k">合片 + 4K 精修</option>
+                        </select>
+                      </label>
+                    )}
                     {customerBeta ? (
                       <div className="grid grid-cols-2 gap-2">
                         <button

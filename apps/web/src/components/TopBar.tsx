@@ -193,11 +193,19 @@ export const TopBar: React.FC = () => {
             <button
               type="button"
               onClick={() => setOpenModal("about-beta")}
-              className="flex items-center gap-1 px-2 sm:px-2.5 py-1.5 rounded-md bg-[#13241c] border border-[#2e5d47] hover:border-[#3ca374] text-[12px] sm:text-[13px] text-[#7ee8ba] font-medium whitespace-nowrap transition-[border-color] duration-150 cursor-pointer"
-              title="内置样片离线体验"
+              className={`flex items-center gap-1 px-2 sm:px-2.5 py-1.5 rounded-md border text-[12px] sm:text-[13px] font-medium whitespace-nowrap transition-[border-color] duration-150 cursor-pointer ${
+                backendMode === "live-h3"
+                  ? "bg-[#13241c] border-[#2e5d47] hover:border-[#3ca374] text-[#7ee8ba]"
+                  : "bg-[#1d1912] border-[#4a371c] hover:border-[#df9e42] text-[#f6c478]"
+              }`}
+              title={backendMode === "live-h3" ? "已直连 MiniMax-H3 实时算力" : "点击连接 H3 算力或查看离线样片说明"}
             >
-              <Sparkles className="w-3.5 h-3.5 shrink-0 text-[#3ca374]" />
-              <span>样片体验 · 离线</span>
+              <Sparkles
+                className={`w-3.5 h-3.5 shrink-0 ${
+                  backendMode === "live-h3" ? "text-[#3ca374]" : "text-[#df9e42]"
+                }`}
+              />
+              <span>{backendMode === "live-h3" ? "H3 v1.7.0 直连" : "样片体验 · 连算力"}</span>
             </button>
           ) : (
             <button
@@ -209,7 +217,7 @@ export const TopBar: React.FC = () => {
               <span className="font-medium text-[#df9e42]">
                 {backendMode === "bff-unreachable"
                   ? "任务后端离线"
-                  : backendInfo.liveGateway
+                  : backendMode === "live-h3" || backendInfo.liveGateway
                     ? "实机 H3"
                     : backendMode === "sqlite-bff"
                       ? "SQLite BFF"

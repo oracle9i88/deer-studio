@@ -12,6 +12,6 @@ export const BRAND = {
   manifestExt: ".deer.json",
   bundleExt: ".deer.zip",
   agentExt: ".deer-agent.json",
-  appVersion: "0.2.0-beta.3",
-  androidVersionCode: 20004,
+  appVersion: "0.2.0-beta.4",
+  androidVersionCode: 20005,
 } as const;

@@ -15,7 +15,7 @@ import { DirectorSidebar } from "./DirectorSidebar";
  * - In Dev/QA mode ("精修与任务记录"): uses shared `deriveNodeEnhanceStatus` matching `ABComparatorModal`.
  */
 export const MobileMasterView: React.FC = () => {
-  const { graph, resolvedAssetUrls, runs, updateNodeConfig, generateNodes, isSubmitting, openABCompare, setOpenModal } =
+  const { graph, resolvedAssetUrls, runs, backendInfo, updateNodeConfig, generateNodes, isSubmitting, openABCompare, setOpenModal } =
     useStudioStore();
   const customerBeta = isCustomerBetaMode();
   const [subTab, setSubTab] = useState<"enhance" | "runs">("enhance");
@@ -109,21 +109,27 @@ export const MobileMasterView: React.FC = () => {
                 <p className="text-[13px] text-[#98a8a0]">
                   当前时间线共 {graph.timeline.clips.length} 段。精修与合片保留不可变原片，按叠化后输出成片时长处理（离线联调输出标注样片预览）。
                 </p>
-                <label className="block space-y-1">
-                  <span className="text-[13px] text-[#98a8a0]">选择精修规格</span>
-                  <select
-                    value={masterCfg.enhanceMode}
-                    onChange={(e) =>
-                      updateNodeConfig(master.id, { enhanceMode: e.target.value as EnhanceMode })
-                    }
-                    className="w-full rounded-md bg-[#0e1210] border border-[#242f2a] px-3 py-2 text-[14px] text-[#f1f4f2]"
-                  >
-                    <option value="none">仅叠化合片</option>
-                    <option value="1080p_master">1080p 7B-Sharp 锐化</option>
-                    <option value="2k">2K 精修</option>
-                    <option value="4k">4K 电影母带</option>
-                  </select>
-                </label>
+                {backendInfo.liveCapabilities?.enhanceEnabled === false ? (
+                  <div className="p-2.5 rounded-md bg-[#131a17] border border-[#242f2a] text-[12px] text-[#98a8a0]">
+                    当前集群专注原生 1080p 电影直出（2K/4K 精修已下线）。
+                  </div>
+                ) : (
+                  <label className="block space-y-1">
+                    <span className="text-[13px] text-[#98a8a0]">选择精修规格</span>
+                    <select
+                      value={masterCfg.enhanceMode}
+                      onChange={(e) =>
+                        updateNodeConfig(master.id, { enhanceMode: e.target.value as EnhanceMode })
+                      }
+                      className="w-full rounded-md bg-[#0e1210] border border-[#242f2a] px-3 py-2 text-[14px] text-[#f1f4f2]"
+                    >
+                      <option value="none">仅叠化合片</option>
+                      <option value="1080p_master">1080p 7B-Sharp 锐化</option>
+                      <option value="2k">2K 精修</option>
+                      <option value="4k">4K 电影母带</option>
+                    </select>
+                  </label>
+                )}
 
                 <div className="flex items-center gap-2 pt-1">
                   <button

@@ -14,9 +14,21 @@ import {
   type GatewayTransportMode,
 } from "./backendAffinity";
 import { studioDb } from "./db";
+import {
+  clearSavedLiveH3Config,
+  connectLiveH3,
+  getBatchDirectH3,
+  loadSavedLiveH3Config,
+  resolveByIdempotencyDirectH3,
+  saveLiveH3Config,
+  setActiveLiveH3Session,
+  submitBatchDirectH3,
+  type LiveH3Capabilities,
+  type LiveH3ConnectionResult,
+} from "./liveH3Direct";
 import { persistentGateway, subscribeGatewaySync } from "./persistentGateway";
 
-export type { BackendEnv, GatewayTransportMode };
+export type { BackendEnv, GatewayTransportMode, LiveH3Capabilities };
 
 export interface ActiveBackendInfo {
   mode: GatewayTransportMode;
@@ -24,8 +36,11 @@ export interface ActiveBackendInfo {
   instanceId: string | null;
   lastKnownBffInstanceId: string | null;
   lastReachableAt: number | null;
-  /** True when the BFF runs jobs on a real H3 gateway. */
+  /** True when the BFF or direct client runs jobs on a real H3 gateway. */
   liveGateway?: boolean;
+  liveBaseUrl?: string;
+  liveTenantName?: string;
+  liveCapabilities?: LiveH3Capabilities;
   error?: string;
 }
 
@@ -139,6 +154,28 @@ async function probeBffHealthOnce(timeoutMs = 1500): Promise<
 export async function detectGatewayTransport(): Promise<ActiveBackendInfo> {
   const now = Date.now();
 
+  // If the user previously saved a direct live H3 connection, try restoring it first.
+  // In Airplane Mode / offline this fails fast and falls back cleanly to local-demo.
+  const savedLive = loadSavedLiveH3Config();
+  if (savedLive) {
+    const liveRes = await connectLiveH3(savedLive.baseUrl, savedLive.apiKey);
+    if (liveRes.ok) {
+      setActiveLiveH3Session({ baseUrl: liveRes.baseUrl, apiKey: savedLive.apiKey }, liveRes.capabilities);
+      activeBackend = {
+        mode: "live-h3",
+        env: "live-h3",
+        instanceId: liveRes.instanceId,
+        lastKnownBffInstanceId: null,
+        lastReachableAt: now,
+        liveGateway: true,
+        liveBaseUrl: liveRes.baseUrl,
+        liveTenantName: liveRes.tenantName,
+        liveCapabilities: liveRes.capabilities,
+      };
+      return { ...activeBackend };
+    }
+  }
+
   // Customer Beta APK / offline trial flavor NEVER probes 127.0.0.1 / /api/health!
   // Starts immediately in isolated local-demo mode so Airplane Mode works with 0 network calls.
   if (isCustomerBetaMode()) {
@@ -200,6 +237,29 @@ export function getActiveBackendInfo(): ActiveBackendInfo {
   return { ...activeBackend };
 }
 
+export function activateLiveH3Backend(res: LiveH3ConnectionResult, apiKey: string, persist = true): ActiveBackendInfo {
+  setActiveLiveH3Session({ baseUrl: res.baseUrl, apiKey }, res.capabilities);
+  if (persist) saveLiveH3Config({ baseUrl: res.baseUrl, apiKey });
+  activeBackend = {
+    mode: "live-h3",
+    env: "live-h3",
+    instanceId: res.instanceId,
+    lastKnownBffInstanceId: activeBackend.lastKnownBffInstanceId,
+    lastReachableAt: Date.now(),
+    liveGateway: true,
+    liveBaseUrl: res.baseUrl,
+    liveTenantName: res.tenantName,
+    liveCapabilities: res.capabilities,
+  };
+  return { ...activeBackend };
+}
+
+export async function deactivateLiveH3Backend(): Promise<ActiveBackendInfo> {
+  setActiveLiveH3Session(null);
+  clearSavedLiveH3Config();
+  return detectGatewayTransport();
+}
+
 const UNAUTHORIZED_MESSAGE = "BFF 拒绝了访问令牌：请在「引擎配置」里填写该 BFF 的访问令牌（DEER_BFF_ACCESS_TOKEN）。";
 
 async function safeBffJsonFetch<T>(
@@ -252,6 +312,15 @@ export const studioGateway = {
     enhanceSpecs?: Record<string, StandaloneEnhanceSpec>;
     chaosMode: ChaosMode;
   }): Promise<{ ok: true; batch: AcceptedBatch } | { ok: false; uncertainReceipt: boolean; error: SubmitBatchError }> {
+    if (activeBackend.env === "live-h3") {
+      return submitBatchDirectH3({
+        graph: params.graph,
+        executionIntentId: params.executionIntentId,
+        idempotencyKey: params.idempotencyKey,
+        nodeIds: params.nodeIds,
+      });
+    }
+
     if (activeBackend.env === "sqlite-bff") {
       if (activeBackend.mode === "bff-unreachable") {
         return {
@@ -360,6 +429,10 @@ export const studioGateway = {
       return { ok: false, backendMismatch: true, error: affinity.reason };
     }
 
+    if (affinity.target === "live-h3") {
+      return resolveByIdempotencyDirectH3(params.idempotencyKey);
+    }
+
     if (affinity.target === "sqlite-bff") {
       const res = await safeBffJsonFetch<
         | { ok: true; found: true; batch: AcceptedBatch }
@@ -390,6 +463,10 @@ export const studioGateway = {
   async getBatch(
     batchId: string,
   ): Promise<{ ok: true; batch: AcceptedBatch } | { ok: false; transient: boolean; error: string }> {
+    if (activeBackend.env === "live-h3") {
+      const b = getBatchDirectH3(batchId);
+      return b ? { ok: true, batch: b } : { ok: false, transient: false, error: "实时任务记录已结束或页面已刷新" };
+    }
     if (activeBackend.env === "sqlite-bff") {
       if (activeBackend.mode === "bff-unreachable") {
         const refreshed = await detectGatewayTransport();

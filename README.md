@@ -2,12 +2,12 @@
 
 ## Android 客户端下载（内测版）
 
-- **最新安装包直链（v0.2.0-beta.3 · build 20004）**：  
-  [点击下载 `DeerStudio-0.2.0-beta.3-release.apk` (4.5 MiB)](https://github.com/oracle9i88/deer-studio/releases/download/v0.2.0-beta.3/DeerStudio-0.2.0-beta.3-release.apk)
+- **最新安装包直链（v0.2.0-beta.4 · build 20005）**：  
+  [点击下载 `DeerStudio-0.2.0-beta.4-release.apk` (4.5 MiB)](https://github.com/oracle9i88/deer-studio/releases/download/v0.2.0-beta.4/DeerStudio-0.2.0-beta.4-release.apk)
 - **全部发布版本**：[GitHub Releases](https://github.com/oracle9i88/deer-studio/releases)
-- **系统要求**：Android 8.0+（`minSdk 26`），固定包名 `studio.deer.app.beta`，支持从 `beta.1` / `beta.2` 直接覆盖升级且保留本地工程、自定义智能体与反馈草稿。
-- **安装包 SHA-256**：`5cac84de31af6e6284217517dc89df8b43fbd3d28f63624bfef7adfd48f65488`
-- **当前版本说明**：本版为**离线样片体验版**（完全免费、无需账号、飞行模式可用），新增移动端**「首页直达」工作台**与**「超级智能体」板块**（内置 6 个垂类导演智能体 + 支持从外部渠道粘贴 JSON / Markdown / 提示词或选择文件一键导入与分享）。
+- **系统要求**：Android 8.0+（`minSdk 26`），固定包名 `studio.deer.app.beta`，支持从 `beta.1` / `beta.2` / `beta.3` 直接覆盖升级且保留本地工程、自定义智能体与反馈草稿。
+- **安装包 SHA-256**：`8ef061f9aae4a69d3dc4ccd9776139b56e058ed0722a848ff2efd340f034d506`
+- **当前版本说明**：软件完全免费、单用户、无任何收费模块；默认支持**离线样片体验**（飞行模式可用），同时新增 **MiniMax-H3 `v1.7.0` 实机直连**——在顶部或首页点「连接 H3 算力」，填入自己的 MiniMax-H3 API Key（默认已预填线上 HTTPS 入口），即可在手机端直接生成并播放原生 1080p 有声电影视频（支持 `fast` / `cinema` / `looped` / `ref` 多图锁角色与文生图，并按服务端 `/v1/capabilities` 自动隐藏已下线的 2K/4K 精修项）。
 
 ---
 

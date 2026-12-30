@@ -23,6 +23,7 @@ export const MobileHomeView: React.FC = () => {
     projects,
     customAgents,
     activeAgentId,
+    backendMode,
     setActiveAgent,
     setMobileTab,
     setAgentSubTab,
@@ -98,11 +99,14 @@ export const MobileHomeView: React.FC = () => {
     },
     {
       id: "master",
-      label: "精修导出",
-      sub: "时间线",
+      label: backendMode === "live-h3" ? "H3 算力" : "连接 H3",
+      sub: backendMode === "live-h3" ? "v1.7.0 已连" : "真机出片",
       icon: Sparkles,
-      accent: "text-[#c5d0ca] bg-[#161d1a] border-[#28352f]",
-      onClick: () => setMobileTab("master"),
+      accent:
+        backendMode === "live-h3"
+          ? "text-[#6ee7b7] bg-[#12241c] border-[#264b3b]"
+          : "text-[#df9e42] bg-[#221b10] border-[#3d3018]",
+      onClick: () => setOpenModal("about-beta"),
     },
     {
       id: "export",

@@ -28,6 +28,7 @@ import {
   Undo2,
 } from "lucide-react";
 import { isCustomerBetaMode } from "@/lib/appMode";
+import { isVideoMediaUrl } from "@/lib/assetStore";
 import { deriveNodeEnhanceStatus } from "@/lib/enhanceStatus";
 import { buildStoryboardPlaybackPlan } from "@/lib/storyboardPlayback";
 import { useStudioStore } from "@/store/useStudioStore";
@@ -37,6 +38,7 @@ export const StoryboardView: React.FC = () => {
     graph,
     resolvedAssetUrls,
     runs,
+    backendMode,
     selectedNodeId,
     lastCreatedBatchNodeIds,
     selectNode,
@@ -242,11 +244,21 @@ export const StoryboardView: React.FC = () => {
                 >
                   <div className="aspect-video bg-[#0b0e0d] border-b border-[#242f2a]">
                     {imgSrc(node.previewUrl) ? (
-                      <img
-                        src={imgSrc(node.previewUrl)}
-                        alt={node.title}
-                        className="w-full h-full object-cover"
-                      />
+                      isVideoMediaUrl(node.previewUrl) ? (
+                        <video
+                          src={imgSrc(node.previewUrl)}
+                          controls
+                          playsInline
+                          className="w-full h-full object-cover"
+                          onClick={(e) => e.stopPropagation()}
+                        />
+                      ) : (
+                        <img
+                          src={imgSrc(node.previewUrl)}
+                          alt={node.title}
+                          className="w-full h-full object-cover"
+                        />
+                      )
                     ) : (
                       <div className="w-full h-full flex items-center justify-center text-[#98a8a0] text-[13px]">
                         待生成封面
@@ -290,7 +302,7 @@ export const StoryboardView: React.FC = () => {
 
                     <div className="flex flex-wrap items-center justify-between gap-2 pt-2.5 border-t border-[#242f2a]">
                       <div className="flex items-center gap-3">
-                        {customerBeta ? (
+                        {customerBeta && backendMode !== "live-h3" ? (
                           <button
                             type="button"
                             onClick={(e) => {
